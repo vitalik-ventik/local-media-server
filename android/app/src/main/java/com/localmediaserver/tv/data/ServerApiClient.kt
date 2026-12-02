@@ -338,7 +338,9 @@ class ServerApiClient(private var baseUrl: String) {
             put("requestedMode", requestedMode)
             put("currentPositionMs", currentPositionMs)
             if (audioIdx != null) put("selectedAudioStreamIndex", audioIdx)
-            if (subRef != null) put("selectedSubtitleRef", subRef)
+            if (subRef != null) {
+                put("selectedSubtitleRef", if (subRef.isBlank()) JSONObject.NULL else subRef)
+            }
         }
         val res = sendJson("POST", "/api/v1/playback/sessions/$sessionId/switch-mode", payload)
         return PlaybackSessionModel(

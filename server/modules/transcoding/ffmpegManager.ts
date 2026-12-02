@@ -92,6 +92,7 @@ export class FfmpegManager {
     sourceFilePath: string;
     startPositionSeconds: number;
     audioStreamIndex: number | null;
+    burnSubtitleStreamIndex?: number | null;
     plan: PlaybackPlan;
     onExit?: (code: number | null, stderrTail: string[]) => void;
   }): Promise<{ hlsDir: string; playlistPath: string }> {
@@ -113,8 +114,23 @@ export class FfmpegManager {
 
     args.push('-i', opts.sourceFilePath);
 
-    // Map primary video + selected audio stream
-    args.push('-map', '0:v:0');
+    const maxW = cfg.optimizationProfile.maxWidth || 1920;
+    const shouldBurnBitmapSub =
+      opts.plan.transcodeVideo &&
+      opts.burnSubtitleStreamIndex !== undefined &&
+      opts.burnSubtitleStreamIndex !== null;
+
+    if (shouldBurnBitmapSub) {
+      args.push(
+        '-filter_complex',
+        `[0:v:0]scale='min(${maxW},iw)':-2[vscaled];[vscaled][0:${opts.burnSubtitleStreamIndex}]overlay=eof_action=pass[vout]`,
+        '-map',
+        '[vout]',
+      );
+    } else {
+      args.push('-map', '0:v:0');
+    }
+
     if (opts.audioStreamIndex !== null) {
       args.push('-map', `0:${opts.audioStreamIndex}?`);
     } else {
@@ -142,9 +158,10 @@ export class FfmpegManager {
         '-sc_threshold',
         '0',
       );
-      // Only cap width if source exceeds maxWidth; never blindly downscale 1080p to 720p
-      const maxW = cfg.optimizationProfile.maxWidth || 1920;
-      args.push('-vf', `scale='min(${maxW},iw)':-2`);
+      if (!shouldBurnBitmapSub) {
+        // Only cap width if source exceeds maxWidth; never blindly downscale 1080p to 720p
+        args.push('-vf', `scale='min(${maxW},iw)':-2`);
+      }
     } else {
       args.push('-c:v', 'copy');
     }
@@ -362,18 +379,106 @@ export class FfmpegManager {
       'pipe:1',
     ];
     const { stdout } = await execFileAsync(cfg.ffmpegPath, args, {
+      timeout: 20_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return stdout;
+  }
+
+  public async extractSidecarSubtitleAsVtt(subtitleFilePath: string): Promise<string> {
+    const cfg = this.getConfig();
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      subtitleFilePath,
+      '-f',
+      'webvtt',
+      'pipe:1',
+    ];
+    const { stdout } = await execFileAsync(cfg.ffmpegPath, args, {
       timeout: 15_000,
-      maxBuffer: 5 * 1024 * 1024,
+      maxBuffer: 8 * 1024 * 1024,
     });
     return stdout;
   }
 
   public convertSrtToVtt(srtContent: string): string {
-    const normalized = srtContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const normalized = srtContent
+      .replace(/^\uFEFF/, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .trimStart();
+
+    if (normalized.startsWith('WEBVTT')) {
+      return normalized;
+    }
+
     const converted = normalized.replace(
-      /(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g,
-      '$1.$2 --> $3.$4',
+      /(\d{1,2}:)?(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{1,2}:)?(\d{2}):(\d{2}),(\d{3})/g,
+      (_m, h1, m1, s1, ms1, h2, m2, s2, ms2) =>
+        `${h1 || '00:'}${m1}:${s1}.${ms1} --> ${h2 || '00:'}${m2}:${s2}.${ms2}`,
     );
     return `WEBVTT\n\n${converted}`;
+  }
+
+  public shiftWebVttTimestamps(vttContent: string, offsetMs: number): string {
+    if (!Number.isFinite(offsetMs) || offsetMs <= 0) {
+      return vttContent;
+    }
+
+    const parseVttMs = (ts: string): number => {
+      const parts = ts.trim().split(':');
+      if (parts.length === 3) {
+        const h = Number(parts[0]);
+        const m = Number(parts[1]);
+        const [s, ms = '0'] = parts[2].split('.');
+        return ((h * 3600 + m * 60 + Number(s)) * 1000) + Number(ms.padEnd(3, '0').slice(0, 3));
+      }
+      const m = Number(parts[0]);
+      const [s, ms = '0'] = parts[1].split('.');
+      return ((m * 60 + Number(s)) * 1000) + Number(ms.padEnd(3, '0').slice(0, 3));
+    };
+
+    const formatVttMs = (msVal: number): string => {
+      const clamped = Math.max(0, Math.round(msVal));
+      const h = Math.floor(clamped / 3_600_000);
+      const m = Math.floor((clamped % 3_600_000) / 60_000);
+      const s = Math.floor((clamped % 60_000) / 1000);
+      const ms = clamped % 1000;
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+    };
+
+    const normalized = vttContent.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const blocks = normalized.split(/\n{2,}/);
+    const out: string[] = [];
+
+    for (const block of blocks) {
+      const lines = block.split('\n');
+      const timingIdx = lines.findIndex((l) => l.includes('-->'));
+      if (timingIdx === -1) {
+        if (block.trim().startsWith('WEBVTT') || out.length === 0) {
+          out.push(block);
+        }
+        continue;
+      }
+
+      const timingLine = lines[timingIdx];
+      const match = timingLine.match(
+        /((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})(.*)/,
+      );
+      if (!match) continue;
+
+      const startShifted = parseVttMs(match[1]) - offsetMs;
+      const endShifted = parseVttMs(match[2]) - offsetMs;
+      if (endShifted <= 0) continue;
+
+      const newTiming = `${formatVttMs(Math.max(0, startShifted))} --> ${formatVttMs(endShifted)}${match[3] || ''}`;
+      const rebuilt = [...lines.slice(0, timingIdx), newTiming, ...lines.slice(timingIdx + 1)].join('\n');
+      out.push(rebuilt);
+    }
+
+    return out.length > 0 ? out.join('\n\n') : 'WEBVTT\n\n';
   }
 }

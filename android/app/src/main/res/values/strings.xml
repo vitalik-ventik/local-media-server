@@ -43,6 +43,11 @@
     <string name="player_audio">Audio</string>
     <string name="player_subtitles">Subtitles</string>
     <string name="player_subtitles_off">Off</string>
+    <string name="player_select_audio">Select Audio Track</string>
+    <string name="player_select_subtitles">Select Subtitles</string>
+    <string name="player_no_audio_tracks">No audio tracks found</string>
+    <string name="player_sidecar_badge">Sidecar</string>
+    <string name="player_bitmap_badge">Burn-in</string>
     <string name="player_switching">Preparing transcoded stream near current position…</string>
     <string name="player_error">Playback failed in current mode.</string>
     <string name="player_switch_transcode">Switch to Transcode</string>

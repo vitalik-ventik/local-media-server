@@ -946,7 +946,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
 
       let resolvedSubRef: string | null = null;
       if (selectedSubtitleRef !== undefined) {
-        resolvedSubRef = selectedSubtitleRef;
+        resolvedSubRef = selectedSubtitleRef === '' ? null : selectedSubtitleRef;
       } else if (trackResolution.subtitleSelection) {
         resolvedSubRef =
           trackResolution.subtitleSelection.kind === 'SIDECAR'
@@ -965,6 +965,15 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         profile,
       );
 
+      let burnSubIdx: number | null = null;
+      if (plan.selectedMode === 'TRANSCODE' && resolvedSubRef?.startsWith('stream:')) {
+        const subStreamIdx = Number(resolvedSubRef.slice('stream:'.length));
+        const subRow = streams.find((s) => s.stream_type === 'SUBTITLE' && s.stream_index === subStreamIdx);
+        if (subRow?.is_bitmap_subtitle) {
+          burnSubIdx = subStreamIdx;
+        }
+      }
+
       const sessionId = uuidv4();
       const now = new Date().toISOString();
       let hlsDir: string | null = null;
@@ -976,6 +985,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
             sourceFilePath: file.file_path,
             startPositionSeconds: Number(startPositionMs) / 1000,
             audioStreamIndex: resolvedAudioIdx,
+            burnSubtitleStreamIndex: burnSubIdx,
             plan,
             onExit: (code, stderrTail) => {
               if (code !== 0 && code !== null) {
@@ -1056,7 +1066,11 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
           ? selectedAudioStreamIndex
           : oldSession.selected_audio_stream_index;
       const subRef =
-        selectedSubtitleRef !== undefined ? selectedSubtitleRef : oldSession.selected_subtitle_ref;
+        selectedSubtitleRef !== undefined
+          ? selectedSubtitleRef === ''
+            ? null
+            : selectedSubtitleRef
+          : oldSession.selected_subtitle_ref;
 
       const profile: ClientCapabilityProfile =
         capabilityProfile || JSON.parse(client?.capability_profile_json || '{}') || DEFAULT_BROWSER_CAPABILITY;
@@ -1069,15 +1083,28 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         profile,
       );
 
-      // Idempotent guard: if same mode and same audio track is already active, return current session
+      // Idempotent guard: if same mode and same audio track are active in DIRECT_PLAY, update subtitle selection in-place
       if (
         oldSession.ended_at === null &&
         oldSession.playback_mode === plan.selectedMode &&
         oldSession.selected_audio_stream_index === audioIdx &&
         plan.selectedMode === 'DIRECT_PLAY'
       ) {
+        if (oldSession.selected_subtitle_ref !== subRef) {
+          db.prepare('UPDATE playback_sessions SET selected_subtitle_ref = ? WHERE id = ?').run(subRef, oldSession.id);
+          oldSession.selected_subtitle_ref = subRef;
+        }
         res.json(buildSessionPayload(oldSession));
         return;
+      }
+
+      let burnSubIdx: number | null = null;
+      if (plan.selectedMode === 'TRANSCODE' && subRef?.startsWith('stream:')) {
+        const subStreamIdx = Number(subRef.slice('stream:'.length));
+        const subRow = streams.find((s) => s.stream_type === 'SUBTITLE' && s.stream_index === subStreamIdx);
+        if (subRow?.is_bitmap_subtitle) {
+          burnSubIdx = subStreamIdx;
+        }
       }
 
       const newSessionId = uuidv4();
@@ -1095,6 +1122,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
             sourceFilePath: file.file_path,
             startPositionSeconds: Math.max(0, Number(currentPositionMs) / 1000),
             audioStreamIndex: audioIdx,
+            burnSubtitleStreamIndex: burnSubIdx,
             plan,
           });
           hlsDir = started.hlsDir;
@@ -1285,7 +1313,16 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       const file = db.prepare('SELECT * FROM media_files WHERE id = ?').get(session.media_file_id) as any;
       if (!file) throw new AppError('NOT_FOUND', 'Media file not found.', 404);
 
+      const isHls = session.playback_mode === 'TRANSCODE' || session.playback_mode === 'DIRECT_STREAM';
+      const offsetQuery = req.query.offsetMs !== undefined ? Number(req.query.offsetMs) : null;
+      const offsetMs = offsetQuery !== null && Number.isFinite(offsetQuery)
+        ? Math.max(0, offsetQuery)
+        : isHls
+          ? Math.max(0, Number(session.position_ms) || 0)
+          : 0;
+
       res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
 
       if (subRef.startsWith('sidecar:')) {
         const sidecarId = subRef.slice('sidecar:'.length);
@@ -1295,9 +1332,22 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         if (!sidecar || !fs.existsSync(sidecar.file_path)) {
           throw new AppError('NOT_FOUND', 'Subtitle sidecar not found.', 404);
         }
-        const raw = fs.readFileSync(sidecar.file_path, 'utf-8');
-        const vtt = sidecar.format === 'vtt' ? raw : ffmpegManager.convertSrtToVtt(raw);
-        res.send(vtt);
+        const fmt = String(sidecar.format || '').toLowerCase();
+        let vtt: string;
+        if (fmt === 'vtt') {
+          vtt = fs.readFileSync(sidecar.file_path, 'utf-8').replace(/^\uFEFF/, '');
+        } else if (fmt === 'srt' || sidecar.file_path.toLowerCase().endsWith('.srt')) {
+          const raw = fs.readFileSync(sidecar.file_path, 'utf-8');
+          vtt = ffmpegManager.convertSrtToVtt(raw);
+        } else {
+          try {
+            vtt = await ffmpegManager.extractSidecarSubtitleAsVtt(sidecar.file_path);
+          } catch {
+            const raw = fs.readFileSync(sidecar.file_path, 'utf-8');
+            vtt = ffmpegManager.convertSrtToVtt(raw);
+          }
+        }
+        res.send(offsetMs > 0 ? ffmpegManager.shiftWebVttTimestamps(vtt, offsetMs) : vtt);
         return;
       }
 
@@ -1311,7 +1361,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
           throw new AppError('VALIDATION_ERROR', 'Bitmap subtitles cannot be delivered as WebVTT.', 400);
         }
         const vtt = await ffmpegManager.extractEmbeddedSubtitleAsVtt(file.file_path, streamIdx);
-        res.send(vtt);
+        res.send(offsetMs > 0 ? ffmpegManager.shiftWebVttTimestamps(vtt, offsetMs) : vtt);
         return;
       }
 

@@ -43,6 +43,11 @@
     <string name="player_audio">Аудіо</string>
     <string name="player_subtitles">Субтитри</string>
     <string name="player_subtitles_off">Вимкнено</string>
+    <string name="player_select_audio">Вибір аудіодоріжки</string>
+    <string name="player_select_subtitles">Вибір субтитрів</string>
+    <string name="player_no_audio_tracks">Аудіодоріжки не знайдено</string>
+    <string name="player_sidecar_badge">Зовнішні</string>
+    <string name="player_bitmap_badge">Вшиті</string>
     <string name="player_switching">Підготовка транскодованого потоку з поточної позиції…</string>
     <string name="player_error">Не вдалося відтворити у вибраному режимі.</string>
     <string name="player_switch_transcode">Перемкнути на транскодування</string>

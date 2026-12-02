@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Captions, Pause, Play, Settings, Volume2 } from 'lucide-react';
+import { ArrowLeft, Captions, Check, Pause, Play, Settings, Volume2, X } from 'lucide-react';
 import backdropImg from '../assets/images/backdrop_orbital_horizon_1796224968732.jpg';
 import { TV_TRANSLATIONS, type AppLocale } from '../i18n/translations.ts';
 
@@ -8,6 +8,12 @@ interface AndroidPlayerPreviewProps {
 }
 
 const PREVIEW_DURATION_SEC = 6490; // 1:48:10
+
+const SAMPLE_SUBTITLE_LINES: Record<string, string> = {
+  'EN · English': 'Telemetry link confirmed — entering orbital corridor.',
+  'RU · Russian': 'Телеметрия подтверждена — входим в орбитальный коридор.',
+  'UK · Ukrainian': 'Телеметрію підтверджено — входимо в орбітальний коридор.',
+};
 
 export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ locale }) => {
   const strings = TV_TRANSLATIONS[locale];
@@ -41,7 +47,7 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
     return () => clearInterval(timer);
   }, [isPlaying]);
 
-  // Exact 5-second auto-hide behavior matching PlayerScreen.kt
+  // Auto-hide ONLY while playing; keep controls visible continuously while paused
   useEffect(() => {
     if (!showOverlay || !isPlaying || activePanel !== 'NONE') return;
     const timeout = setTimeout(() => {
@@ -58,7 +64,7 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
   const handleTogglePlay = () => {
     setIsPlaying((p) => {
       const next = !p;
-      bumpTimer(next ? strings.player.play : strings.player.pause);
+      bumpTimer(next ? strings.player.play : `${strings.player.pause} (OSD stays open)`);
       return next;
     });
   };
@@ -66,7 +72,7 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
   const handleBackAction = () => {
     if (activePanel !== 'NONE') {
       setActivePanel('NONE');
-      bumpTimer('Closed sub-panel');
+      bumpTimer('Closed popup');
     } else if (showOverlay) {
       setShowOverlay(false);
       setLastActionNote('OSD hidden (next Back exits player)');
@@ -76,6 +82,8 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
   };
 
   const handleDirection = (dir: 'UP' | 'DOWN' | 'LEFT' | 'RIGHT' | 'CENTER') => {
+    if (activePanel !== 'NONE') return;
+
     if (!showOverlay) {
       setFocusedRow(1);
       if (dir === 'LEFT') handleSeek(-10);
@@ -85,8 +93,6 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
     }
 
     bumpTimer();
-
-    if (activePanel !== 'NONE') return;
 
     if (focusedRow === 1) {
       if (dir === 'LEFT') handleSeek(-10);
@@ -110,9 +116,39 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
-      if (e.code === 'Space' || e.key.toLowerCase() === 'p' || e.key === 'MediaPlayPause') {
+      const k = e.key.toLowerCase();
+      if (e.code === 'Space' || k === 'p' || k === 'k' || e.key === 'MediaPlayPause') {
+        if (activePanel === 'NONE') {
+          e.preventDefault();
+          handleTogglePlay();
+        }
+      } else if (k === 's' || k === 'c') {
         e.preventDefault();
-        handleTogglePlay();
+        setActivePanel((cur) => (cur === 'SUB' ? 'NONE' : 'SUB'));
+        bumpTimer('Subtitles popup (S / C)');
+      } else if (k === 'a') {
+        e.preventDefault();
+        setActivePanel((cur) => (cur === 'AUDIO' ? 'NONE' : 'AUDIO'));
+        bumpTimer('Audio popup (A)');
+      } else if (k === 'm') {
+        e.preventDefault();
+        setActivePanel((cur) => (cur === 'MODE' ? 'NONE' : 'MODE'));
+        bumpTimer('Mode popup (M)');
+      } else if (k === 'j') {
+        e.preventDefault();
+        handleSeek(-10);
+      } else if (k === 'l') {
+        e.preventDefault();
+        handleSeek(10);
+      } else if (e.key === 'MediaTrackNext') {
+        e.preventDefault();
+        handleSeek(30);
+      } else if (e.key === 'MediaTrackPrevious') {
+        e.preventDefault();
+        handleSeek(-30);
+      } else if (e.key === 'MediaStop') {
+        e.preventDefault();
+        setLastActionNote('Exit Player (MediaStop)');
       } else if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
         handleBackAction();
@@ -150,6 +186,71 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
 
   const progressPct = (currentTimeSec / PREVIEW_DURATION_SEC) * 100;
 
+  const popupItems: { id: string; label: string; badge?: string; selected: boolean; onClick: () => void }[] =
+    activePanel === 'MODE'
+      ? (
+          [
+            ['AUTO', strings.player.modeAuto],
+            ['DIRECT_PLAY', strings.player.modeDirectPlay],
+            ['DIRECT_STREAM', strings.player.modeDirectStream],
+            ['TRANSCODE', strings.player.modeTranscode],
+          ] as const
+        ).map(([key, label]) => ({
+          id: key,
+          label,
+          badge: key,
+          selected: selectedMode === key,
+          onClick: () => {
+            setSelectedMode(key);
+            setActivePanel('NONE');
+            bumpTimer(`Mode: ${key}`);
+          },
+        }))
+      : activePanel === 'AUDIO'
+        ? [
+            { label: 'EN · EAC3 · English Original', badge: '6ch' },
+            { label: 'RU · AC3 · Dubbing Studio', badge: '6ch' },
+            { label: 'UK · AAC · Ukrainian Studio', badge: '2ch' },
+          ].map((item) => {
+            const key = item.label.split(' · ').slice(0, 2).join(' · ') + (item.label.includes('5.1') ? '' : '');
+            return {
+              id: item.label,
+              label: item.label,
+              badge: item.badge,
+              selected: selectedAudio.startsWith(key.slice(0, 8)),
+              onClick: () => {
+                setSelectedAudio(item.label);
+                setActivePanel('NONE');
+                bumpTimer(`Audio: ${item.label}`);
+              },
+            };
+          })
+        : activePanel === 'SUB'
+          ? [
+              { id: 'off', label: strings.player.subtitlesOff, badge: undefined, val: null as string | null },
+              { id: 'en', label: 'EN · English', badge: 'SRT', val: 'EN · English' },
+              { id: 'ru', label: 'RU · Russian', badge: 'WEBVTT', val: 'RU · Russian' },
+              { id: 'uk', label: 'UK · Ukrainian', badge: 'Sidecar', val: 'UK · Ukrainian' },
+            ].map((item) => ({
+              id: item.id,
+              label: item.label,
+              badge: item.badge,
+              selected: selectedSub === item.val,
+              onClick: () => {
+                setSelectedSub(item.val);
+                setActivePanel('NONE');
+                bumpTimer(`Subtitles: ${item.val || 'Off'}`);
+              },
+            }))
+          : [];
+
+  const popupHeading =
+    activePanel === 'AUDIO'
+      ? strings.player.audioTrack
+      : activePanel === 'SUB'
+        ? strings.player.subtitleTrack
+        : strings.player.modeLabel;
+
   return (
     <div className="mx-auto max-w-6xl px-6 py-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -158,9 +259,9 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
             Android TV Player Controls — Interactive Preview
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Test keyboard/remote behavior here: Space / P (Play/Pause), Up / Down (switch rows), Left / Right
-            (seek ±10s on Row 1, switch buttons on Row 2), Esc / Backspace (hide panel first, then exit). Auto-hides
-            after 5s while playing.
+            Shortcuts: <strong>S</strong> / <strong>C</strong> (Subtitles), <strong>A</strong> (Audio),{' '}
+            <strong>M</strong> (Mode), <strong>Space</strong> / <strong>P</strong> / <strong>K</strong> (Play/Pause),{' '}
+            <strong>←/→</strong> or <strong>J/L</strong> (±10s), tap video to Play/Pause.
           </p>
         </div>
 
@@ -205,8 +306,13 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
         </div>
       </div>
 
-      {/* 16:9 Android TV Screen Simulation */}
-      <div className="relative aspect-video w-full overflow-hidden rounded-2xl border border-slate-800 bg-black shadow-2xl">
+      {/* 16:9 Android TV Screen Simulation (click/tap anywhere on video toggles Play/Pause) */}
+      <div
+        onClick={() => {
+          if (activePanel === 'NONE') handleTogglePlay();
+        }}
+        className="relative aspect-video w-full cursor-pointer overflow-hidden rounded-2xl border border-slate-800 bg-black shadow-2xl select-none"
+      >
         <img
           src={backdropImg}
           alt="Orbital Horizon"
@@ -221,14 +327,33 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
           </div>
         ) : null}
 
-        {/* OSD Overlay (Fades after 5s timeout) */}
+        {/* Live Subtitle Preview Overlay */}
+        {selectedSub ? (
+          <div
+            className={`pointer-events-none absolute left-1/2 -translate-x-1/2 transition-all duration-300 ${
+              showOverlay ? 'bottom-44' : 'bottom-10'
+            }`}
+          >
+            <div className="rounded bg-black/75 px-4 py-1.5 text-center text-base font-medium text-white shadow-lg">
+              {SAMPLE_SUBTITLE_LINES[selectedSub] || SAMPLE_SUBTITLE_LINES['EN · English']}
+            </div>
+          </div>
+        ) : null}
+
+        {/* OSD Overlay (stays open while paused; fades 5s after play) */}
         <div
           className={`absolute inset-0 flex flex-col justify-between p-6 transition-opacity duration-300 ${
             showOverlay ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
           {/* Top Header Bar */}
-          <div className="flex items-center justify-between rounded-xl bg-black/65 px-5 py-3 backdrop-blur-sm">
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              bumpTimer();
+            }}
+            className="flex cursor-default items-center justify-between rounded-xl bg-black/65 px-5 py-3 backdrop-blur-sm"
+          >
             <div className="flex items-center gap-4">
               <button
                 onClick={handleBackAction}
@@ -243,90 +368,13 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
           </div>
 
           {/* Bottom 2-Row Controls */}
-          <div className="rounded-2xl bg-black/80 p-5 backdrop-blur-md space-y-3">
-            {/* Sub-panel chips (Mode / Audio / Subtitles) */}
-            {activePanel === 'MODE' ? (
-              <div className="pb-2">
-                <p className="text-sm font-medium text-white mb-2">{strings.player.modeLabel}</p>
-                <div className="flex flex-wrap gap-2">
-                  {(
-                    [
-                      ['AUTO', strings.player.modeAuto],
-                      ['DIRECT_PLAY', strings.player.modeDirectPlay],
-                      ['DIRECT_STREAM', strings.player.modeDirectStream],
-                      ['TRANSCODE', strings.player.modeTranscode],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      onClick={() => {
-                        setSelectedMode(key);
-                        setActivePanel('NONE');
-                        bumpTimer(`Mode: ${key}`);
-                      }}
-                      className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium ${
-                        selectedMode === key
-                          ? 'border-emerald-400 bg-emerald-950/70 text-white'
-                          : 'border-slate-600 bg-slate-900 text-slate-200 hover:border-sky-400'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            {activePanel === 'AUDIO' ? (
-              <div className="pb-2">
-                <p className="text-sm font-medium text-white mb-2">{strings.player.audioTrack}</p>
-                <div className="flex flex-wrap gap-2">
-                  {['EN · EAC3 · 5.1', 'RU · AC3 · Dubbing', 'UK · AAC · Studio'].map((a) => (
-                    <button
-                      key={a}
-                      onClick={() => {
-                        setSelectedAudio(a);
-                        setActivePanel('NONE');
-                        bumpTimer(`Audio: ${a}`);
-                      }}
-                      className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium ${
-                        selectedAudio === a
-                          ? 'border-emerald-400 bg-emerald-950/70 text-white'
-                          : 'border-slate-600 bg-slate-900 text-slate-200 hover:border-sky-400'
-                      }`}
-                    >
-                      {a}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            {activePanel === 'SUB' ? (
-              <div className="pb-2">
-                <p className="text-sm font-medium text-white mb-2">{strings.player.subtitleTrack}</p>
-                <div className="flex flex-wrap gap-2">
-                  {[null, 'EN · English', 'RU · Russian', 'UK · Ukrainian'].map((sub) => (
-                    <button
-                      key={sub || 'off'}
-                      onClick={() => {
-                        setSelectedSub(sub);
-                        setActivePanel('NONE');
-                        bumpTimer(`Subs: ${sub || 'Off'}`);
-                      }}
-                      className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium ${
-                        selectedSub === sub
-                          ? 'border-emerald-400 bg-emerald-950/70 text-white'
-                          : 'border-slate-600 bg-slate-900 text-slate-200 hover:border-sky-400'
-                      }`}
-                    >
-                      {sub || strings.player.subtitlesOff}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              bumpTimer();
+            }}
+            className="cursor-default rounded-2xl bg-black/80 p-5 backdrop-blur-md space-y-3"
+          >
             {/* ROW 1: Play/Pause + Timeline Tracker Slider + Time Labels */}
             <div className="flex items-center gap-3.5">
               <button
@@ -425,6 +473,65 @@ export const AndroidPlayerPreview: React.FC<AndroidPlayerPreviewProps> = ({ loca
             </div>
           </div>
         </div>
+
+        {/* Centered Vertical List Popup Form (Mode / Audio / Subtitles) */}
+        {activePanel !== 'NONE' ? (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setActivePanel('NONE');
+              bumpTimer();
+            }}
+            className="absolute inset-0 z-20 flex items-center justify-center bg-black/65 p-6 backdrop-blur-xs"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md cursor-default rounded-2xl border border-slate-700 bg-[#0F172A] p-5 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-3">
+                <h3 className="font-display text-lg font-semibold text-white">{popupHeading}</h3>
+                <button
+                  onClick={() => {
+                    setActivePanel('NONE');
+                    bumpTimer();
+                  }}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {popupItems.map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={item.onClick}
+                    className={`flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left text-sm transition-colors ${
+                      item.selected
+                        ? 'border-emerald-400 bg-emerald-950/50 text-white font-medium'
+                        : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-sky-400 hover:bg-blue-950/60'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                          item.selected ? 'border-emerald-400 bg-emerald-500/20 text-emerald-400' : 'border-slate-500'
+                        }`}
+                      >
+                        {item.selected ? <Check className="h-3 w-3" /> : null}
+                      </span>
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.badge ? (
+                      <span className="ml-3 shrink-0 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-400">
+                        {item.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   );

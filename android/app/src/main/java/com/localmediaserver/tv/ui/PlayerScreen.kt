@@ -2,6 +2,7 @@ package com.localmediaserver.tv.ui
 
 import android.net.Uri
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -11,16 +12,21 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonChecked
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
@@ -35,9 +41,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -46,11 +54,16 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import com.localmediaserver.tv.MainActivity
 import com.localmediaserver.tv.R
 import com.localmediaserver.tv.data.MediaFileModel
+import com.localmediaserver.tv.data.MediaStreamModel
 import com.localmediaserver.tv.data.PlaybackSessionModel
 import com.localmediaserver.tv.data.ServerApiClient
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +74,14 @@ import java.util.Locale
 
 private const val SEEK_STEP_MS = 10_000L
 private const val OSD_HIDE_TIMEOUT_MS = 5_000L
+
+private data class PopupOption(
+    val id: String,
+    val label: String,
+    val badge: String? = null,
+    val selected: Boolean,
+    val onSelect: () -> Unit
+)
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -94,9 +115,24 @@ fun PlayerScreen(
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
     val modeButtonFocusRequester = remember { FocusRequester() }
+    val popupFocusRequester = remember { FocusRequester() }
+
+    val latestSession by rememberUpdatedState(session)
+
+    val audioStreams = remember(mediaFile) {
+        mediaFile.streams.filter { it.streamType.equals("AUDIO", ignoreCase = true) }
+    }
+    val embeddedSubs = remember(mediaFile) {
+        mediaFile.streams.filter { it.streamType.equals("SUBTITLE", ignoreCase = true) }
+    }
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build()
+    }
+    val mediaSession = remember(exoPlayer) {
+        MediaSession.Builder(context, exoPlayer)
+            .setId("lms_player_${System.identityHashCode(exoPlayer)}")
+            .build()
     }
 
     fun bumpOverlayTimer() {
@@ -104,44 +140,140 @@ fun PlayerScreen(
         interactionNonce++
     }
 
-    fun seekBy(deltaMs: Long) {
-        val basePos = if (exoPlayer.currentPosition >= 0) exoPlayer.currentPosition else currentPosMs
-        val maxDur = exoPlayer.duration.takeIf { it > 0 } ?: durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE
-        val target = (basePos + deltaMs).coerceIn(0L, maxDur)
-        exoPlayer.seekTo(target)
-        currentPosMs = target
-        bumpOverlayTimer()
-    }
+    fun applySelectedTracks(tracks: Tracks, s: PlaybackSessionModel?) {
+        if (s == null) return
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
 
-    fun togglePlayPause() {
-        if (exoPlayer.isPlaying) {
-            exoPlayer.pause()
+        // 1) Subtitles (Text Track selection / disable)
+        val subRef = s.selectedSubtitleRef?.takeIf { it.isNotBlank() }
+        val isBurningBitmap = s.protocol == "HLS" &&
+            s.selectedMode == "TRANSCODE" &&
+            subRef != null &&
+            subRef.startsWith("stream:") &&
+            embeddedSubs.any { "stream:${it.streamIndex}" == subRef && it.isBitmapSubtitle }
+
+        if (subRef == null || isBurningBitmap) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
         } else {
-            exoPlayer.play()
+            val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            var matchedGroup: Tracks.Group? = null
+            var matchedIndex = -1
+
+            // Prefer exact ID match from attached SubtitleConfiguration
+            outer@ for (g in textGroups) {
+                for (i in 0 until g.length) {
+                    val fmtId = g.getTrackFormat(i).id
+                    if (fmtId == subRef || fmtId?.endsWith(":$subRef") == true) {
+                        matchedGroup = g
+                        matchedIndex = i
+                        break@outer
+                    }
+                }
+            }
+
+            // Fallback match by label / language if container embedded track lacked ID match
+            if (matchedGroup == null) {
+                val targetLabel = when {
+                    subRef.startsWith("sidecar:") -> {
+                        val scId = subRef.removePrefix("sidecar:")
+                        mediaFile.sidecars.firstOrNull { it.id == scId }?.fileName
+                    }
+                    subRef.startsWith("stream:") -> {
+                        val idx = subRef.removePrefix("stream:").toIntOrNull()
+                        val st = embeddedSubs.firstOrNull { it.streamIndex == idx }
+                        st?.title ?: st?.language
+                    }
+                    else -> null
+                }
+                if (!targetLabel.isNullOrBlank()) {
+                    outer2@ for (g in textGroups) {
+                        for (i in 0 until g.length) {
+                            val fmt = g.getTrackFormat(i)
+                            if (fmt.label.equals(targetLabel, ignoreCase = true) ||
+                                fmt.language.equals(targetLabel, ignoreCase = true)
+                            ) {
+                                matchedGroup = g
+                                matchedIndex = i
+                                break@outer2
+                            }
+                        }
+                    }
+                }
+            }
+
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            if (matchedGroup != null && matchedIndex >= 0) {
+                builder.addOverride(TrackSelectionOverride(matchedGroup.mediaTrackGroup, matchedIndex))
+            }
         }
-        bumpOverlayTimer()
+
+        // 2) Audio track selection in HTTP_DIRECT (multi-track containers)
+        if (s.protocol != "HLS" && s.selectedAudioStreamIndex != null && audioStreams.isNotEmpty()) {
+            val audioEntries = tracks.groups
+                .filter { it.type == C.TRACK_TYPE_AUDIO }
+                .flatMap { g -> (0 until g.length).map { idx -> g to idx } }
+            val ordinal = audioStreams.indexOfFirst { it.streamIndex == s.selectedAudioStreamIndex }
+            val chosen = audioEntries.firstOrNull { (g, idx) ->
+                g.getTrackFormat(idx).id == s.selectedAudioStreamIndex.toString()
+            } ?: audioEntries.getOrNull(ordinal)
+
+            if (chosen != null) {
+                builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                builder.addOverride(TrackSelectionOverride(chosen.first.mediaTrackGroup, chosen.second))
+            }
+        }
+
+        val updatedParams = builder.build()
+        if (updatedParams != exoPlayer.trackSelectionParameters) {
+            exoPlayer.trackSelectionParameters = updatedParams
+        }
     }
 
     fun applyMediaSource(s: PlaybackSessionModel) {
-        val subConfigs = if (s.protocol != "HLS") {
-            mediaFile.sidecars.mapNotNull { sc ->
-                val url = api.absoluteUrl("/api/v1/subtitles/${sc.id}") ?: return@mapNotNull null
-                val mime = when {
-                    sc.fileName.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
-                    sc.fileName.endsWith(".ass", true) || sc.fileName.endsWith(".ssa", true) -> MimeTypes.TEXT_SSA
-                    else -> MimeTypes.APPLICATION_SUBRIP
-                }
+        val isTranscodeMode = s.protocol == "HLS" && s.selectedMode == "TRANSCODE"
+
+        val sidecarConfigs = mediaFile.sidecars.mapNotNull { sc ->
+            val ref = "sidecar:${sc.id}"
+            val url = api.absoluteUrl("/api/v1/media/subtitles/${s.sessionId}/${Uri.encode(ref)}")
+                ?: return@mapNotNull null
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
+                .setId(ref)
+                .setMimeType(MimeTypes.TEXT_VTT)
+                .setLanguage(sc.language)
+                .setLabel(sc.fileName)
+                .setSelectionFlags(if (s.selectedSubtitleRef == ref) C.SELECTION_FLAG_DEFAULT else 0)
+                .build()
+        }
+
+        val embeddedTextConfigs = embeddedSubs
+            .filter { !it.isBitmapSubtitle }
+            .mapNotNull { sub ->
+                val ref = "stream:${sub.streamIndex}"
+                val url = api.absoluteUrl("/api/v1/media/subtitles/${s.sessionId}/${Uri.encode(ref)}")
+                    ?: return@mapNotNull null
+                val label = listOfNotNull(
+                    sub.language?.uppercase(),
+                    sub.title ?: sub.codec.uppercase()
+                ).joinToString(" · ").ifBlank { "Track ${sub.streamIndex}" }
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
-                    .setMimeType(mime)
-                    .setLanguage(sc.language)
-                    .setLabel(sc.fileName)
-                    .setSelectionFlags(
-                        if (s.selectedSubtitleRef == "sidecar:${sc.id}") C.SELECTION_FLAG_DEFAULT else 0
-                    )
+                    .setId(ref)
+                    .setMimeType(MimeTypes.TEXT_VTT)
+                    .setLanguage(sub.language)
+                    .setLabel(label)
+                    .setSelectionFlags(if (s.selectedSubtitleRef == ref) C.SELECTION_FLAG_DEFAULT else 0)
                     .build()
             }
-        } else {
+
+        val subConfigs = if (isTranscodeMode &&
+            s.selectedSubtitleRef?.startsWith("stream:") == true &&
+            embeddedSubs.any { "stream:${it.streamIndex}" == s.selectedSubtitleRef && it.isBitmapSubtitle }
+        ) {
+            // Bitmap subtitle is burned into the HLS video stream by FFmpeg
             emptyList()
+        } else {
+            sidecarConfigs + embeddedTextConfigs
         }
 
         val builder = MediaItem.Builder()
@@ -152,21 +284,31 @@ fun PlayerScreen(
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, s.selectedSubtitleRef.isNullOrBlank())
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+
         exoPlayer.setMediaItem(builder.build())
         exoPlayer.prepare()
         if (s.positionMs > 0 && s.protocol != "HLS") {
             exoPlayer.seekTo(s.positionMs)
         }
+        currentPosMs = s.positionMs
         exoPlayer.playWhenReady = true
     }
 
     fun switchModeOrTrack(
         requestedMode: String,
         audioIdx: Int?,
-        subRef: String?
+        subRef: String?,
+        overridePositionMs: Long? = null
     ) {
         val curSession = session ?: return
-        val resumePos = if (exoPlayer.currentPosition > 0) exoPlayer.currentPosition else currentPosMs
+        val hlsBase = if (curSession.protocol == "HLS") curSession.positionMs else 0L
+        val computedPos = hlsBase + exoPlayer.currentPosition.coerceAtLeast(0L)
+        val resumePos = overridePositionMs ?: if (computedPos > 0L) computedPos else currentPosMs
         scope.launch {
             isSwitching = true
             hasError = false
@@ -180,8 +322,15 @@ fun PlayerScreen(
                     subRef = subRef
                 )
             }.onSuccess { updated ->
+                val mustReloadSource = updated.sessionId != curSession.sessionId ||
+                    updated.playbackUrl != curSession.playbackUrl ||
+                    overridePositionMs != null
                 session = updated
-                applyMediaSource(updated)
+                if (mustReloadSource) {
+                    applyMediaSource(updated)
+                } else {
+                    applySelectedTracks(exoPlayer.currentTracks, updated)
+                }
                 isSwitching = false
                 activePanel = null
                 bumpOverlayTimer()
@@ -191,6 +340,46 @@ fun PlayerScreen(
                 errorDetail = err.message
             }
         }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val curSession = session
+        val maxDur = durationMs.takeIf { it > 0 }
+            ?: exoPlayer.duration.takeIf { it > 0 }
+            ?: Long.MAX_VALUE
+        val target = (currentPosMs + deltaMs).coerceIn(0L, maxDur)
+
+        if (curSession?.protocol == "HLS") {
+            val hlsBase = curSession.positionMs
+            val bufferedDur = exoPlayer.duration.takeIf { it > 0 } ?: 0L
+            val localTarget = target - hlsBase
+            if (localTarget in 0L..bufferedDur) {
+                exoPlayer.seekTo(localTarget)
+                currentPosMs = target
+                bumpOverlayTimer()
+            } else {
+                currentPosMs = target
+                switchModeOrTrack(
+                    requestedMode = curSession.selectedMode,
+                    audioIdx = curSession.selectedAudioStreamIndex,
+                    subRef = curSession.selectedSubtitleRef,
+                    overridePositionMs = target
+                )
+            }
+        } else {
+            exoPlayer.seekTo(target)
+            currentPosMs = target
+            bumpOverlayTimer()
+        }
+    }
+
+    fun togglePlayPause() {
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+        } else {
+            exoPlayer.play()
+        }
+        bumpOverlayTimer()
     }
 
     LaunchedEffect(mediaFile.id) {
@@ -215,27 +404,36 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-hide OSD overlay after inactivity timeout while playing
+    // Auto-hide OSD ONLY while playing; keep controls visible continuously while paused
     LaunchedEffect(showOverlay, isPlaying, activePanel, hasError, isSwitching, interactionNonce) {
         if (showOverlay && isPlaying && activePanel == null && !hasError && !isSwitching) {
             delay(OSD_HIDE_TIMEOUT_MS)
-            showOverlay = false
-        }
-    }
-
-    // Manage focus deterministically when OSD opens/closes
-    LaunchedEffect(showOverlay, hasError, activePanel) {
-        if (!hasError && activePanel == null) {
-            if (showOverlay) {
-                focusedRow = 1
-                runCatching { playPauseFocusRequester.requestFocus() }
-            } else {
-                runCatching { rootFocusRequester.requestFocus() }
+            if (isPlaying) {
+                showOverlay = false
             }
         }
     }
 
-    DisposableEffect(exoPlayer) {
+    // Manage focus deterministically when OSD or popups open/close
+    LaunchedEffect(showOverlay, hasError, activePanel) {
+        if (!hasError) {
+            when {
+                activePanel != null -> {
+                    delay(40)
+                    runCatching { popupFocusRequester.requestFocus() }
+                }
+                showOverlay -> {
+                    focusedRow = 1
+                    runCatching { playPauseFocusRequester.requestFocus() }
+                }
+                else -> {
+                    runCatching { rootFocusRequester.requestFocus() }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(exoPlayer, mediaSession) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
@@ -246,6 +444,10 @@ fun PlayerScreen(
                 }
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                applySelectedTracks(tracks, latestSession)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 hasError = true
                 errorDetail = error.localizedMessage
@@ -254,10 +456,13 @@ fun PlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
-            val lastPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
-            val totalDur = exoPlayer.duration.coerceAtLeast(durationMs)
-            val activeSessionId = session?.sessionId
+            val curSession = latestSession
+            val baseOffset = if (curSession?.protocol == "HLS") curSession.positionMs else 0L
+            val lastPos = (baseOffset + exoPlayer.currentPosition.coerceAtLeast(0L)).coerceAtLeast(currentPosMs)
+            val totalDur = durationMs.coerceAtLeast(exoPlayer.duration.coerceAtLeast(0L))
+            val activeSessionId = curSession?.sessionId
             exoPlayer.removeListener(listener)
+            mediaSession.release()
             exoPlayer.release()
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching {
@@ -275,16 +480,208 @@ fun PlayerScreen(
         var lastServerSyncAt = 0L
         while (true) {
             delay(500)
-            val pos = exoPlayer.currentPosition
+            val curSession = session
+            val baseOffset = if (curSession?.protocol == "HLS") curSession.positionMs else 0L
+            val rawPos = exoPlayer.currentPosition
             val dur = exoPlayer.duration
-            if (pos >= 0 && !isScrubbing) currentPosMs = pos
-            if (dur > 0) durationMs = dur
+            if (rawPos >= 0 && !isScrubbing) {
+                currentPosMs = baseOffset + rawPos
+            }
+            if (dur > 0 && curSession?.protocol != "HLS") {
+                durationMs = dur
+            }
             val now = System.currentTimeMillis()
-            if (exoPlayer.isPlaying && pos > 0 && now - lastServerSyncAt >= 10_000L) {
+            if (exoPlayer.isPlaying && rawPos > 0 && now - lastServerSyncAt >= 10_000L) {
                 lastServerSyncAt = now
+                val syncPos = baseOffset + rawPos
+                val syncDur = durationMs.coerceAtLeast(dur).coerceAtLeast(1L)
                 runCatching {
-                    api.saveProgress(clientId, mediaItemId, episodeId, pos, dur.coerceAtLeast(0L))
+                    api.saveProgress(clientId, mediaItemId, episodeId, syncPos, syncDur)
                 }
+            }
+        }
+    }
+
+    fun handleGlobalKeyEvent(event: KeyEvent): Boolean {
+        val action = event.action
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
+            return false
+        }
+        val isDown = action == KeyEvent.ACTION_DOWN
+        val isFirstDown = isDown && event.repeatCount == 0
+        val code = event.keyCode
+
+        when (code) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> {
+                if (isFirstDown) togglePlayPause()
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (isFirstDown) {
+                    exoPlayer.play()
+                    bumpOverlayTimer()
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (isFirstDown) {
+                    exoPlayer.pause()
+                    bumpOverlayTimer()
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                if (isFirstDown) onClose()
+                return true
+            }
+            KeyEvent.KEYCODE_SPACE,
+            KeyEvent.KEYCODE_P,
+            KeyEvent.KEYCODE_K -> {
+                if (activePanel == null && !hasError) {
+                    if (isFirstDown) togglePlayPause()
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_S,
+            KeyEvent.KEYCODE_C,
+            KeyEvent.KEYCODE_CAPTIONS -> {
+                if (!hasError) {
+                    if (isFirstDown) {
+                        activePanel = if (activePanel == "SUB") null else "SUB"
+                        showOverlay = true
+                        bumpOverlayTimer()
+                    }
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_A,
+            KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
+                if (!hasError) {
+                    if (isFirstDown) {
+                        activePanel = if (activePanel == "AUDIO") null else "AUDIO"
+                        showOverlay = true
+                        bumpOverlayTimer()
+                    }
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_M -> {
+                if (!hasError) {
+                    if (isFirstDown) {
+                        activePanel = if (activePanel == "MODE") null else "MODE"
+                        showOverlay = true
+                        bumpOverlayTimer()
+                    }
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_INFO -> {
+                if (!hasError && activePanel == null) {
+                    if (isFirstDown) {
+                        showOverlay = !showOverlay
+                        if (showOverlay) bumpOverlayTimer()
+                    }
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_MEDIA_REWIND,
+            KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD,
+            KeyEvent.KEYCODE_J -> {
+                if (activePanel == null && !hasError) {
+                    if (isDown) seekBy(-SEEK_STEP_MS)
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+            KeyEvent.KEYCODE_MEDIA_STEP_FORWARD,
+            KeyEvent.KEYCODE_L -> {
+                if (activePanel == null && !hasError) {
+                    if (isDown) seekBy(SEEK_STEP_MS)
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD,
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                if (activePanel == null && !hasError) {
+                    if (isDown) seekBy(-30_000L)
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD,
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (activePanel == null && !hasError) {
+                    if (isDown) seekBy(30_000L)
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_ESCAPE -> {
+                if (isFirstDown) {
+                    when {
+                        activePanel != null -> {
+                            activePanel = null
+                            bumpOverlayTimer()
+                        }
+                        showOverlay -> {
+                            showOverlay = false
+                        }
+                        else -> onClose()
+                    }
+                }
+                return true
+            }
+        }
+
+        // Wake up hidden OSD on D-pad/Enter/Menu even when touch mode cleared Compose focus
+        if (!showOverlay && activePanel == null && !hasError) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_MENU -> {
+                    if (isFirstDown) {
+                        focusedRow = 1
+                        bumpOverlayTimer()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (isDown) {
+                        focusedRow = 1
+                        seekBy(-SEEK_STEP_MS)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) {
+                        focusedRow = 1
+                        seekBy(SEEK_STEP_MS)
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    val activity = context as? MainActivity
+    val latestGlobalKeyHandler by rememberUpdatedState(newValue = { ev: KeyEvent -> handleGlobalKeyEvent(ev) })
+    DisposableEffect(activity) {
+        val interceptor: (KeyEvent) -> Boolean = { ev -> latestGlobalKeyHandler(ev) }
+        activity?.activeKeyInterceptor = interceptor
+        onDispose {
+            if (activity?.activeKeyInterceptor === interceptor) {
+                activity.activeKeyInterceptor = null
             }
         }
     }
@@ -304,103 +701,42 @@ fun PlayerScreen(
         }
     }
 
-    val audioStreams = remember(mediaFile) {
-        mediaFile.streams.filter { it.streamType.equals("AUDIO", ignoreCase = true) }
-    }
-    val embeddedSubs = remember(mediaFile) {
-        mediaFile.streams.filter { it.streamType.equals("SUBTITLE", ignoreCase = true) }
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .focusRequester(rootFocusRequester)
             .focusable()
+            .pointerInput(hasError, activePanel) {
+                detectTapGestures {
+                    if (!hasError && activePanel == null) {
+                        togglePlayPause()
+                    }
+                }
+            }
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) {
                     return@onPreviewKeyEvent false
                 }
                 val code = keyEvent.nativeKeyEvent.keyCode
 
-                // Global USB keyboard & remote media transport keys
-                when (code) {
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                    KeyEvent.KEYCODE_SPACE,
-                    KeyEvent.KEYCODE_P -> {
-                        togglePlayPause()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                        exoPlayer.play()
-                        bumpOverlayTimer()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                        exoPlayer.pause()
-                        bumpOverlayTimer()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_REWIND,
-                    KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD -> {
-                        seekBy(-SEEK_STEP_MS)
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
-                    KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> {
-                        seekBy(SEEK_STEP_MS)
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_ESCAPE -> {
-                        when {
-                            activePanel != null -> {
-                                activePanel = null
-                                bumpOverlayTimer()
-                            }
-                            showOverlay -> {
-                                showOverlay = false
-                            }
-                            else -> onClose()
-                        }
-                        return@onPreviewKeyEvent true
+                if (hasError) return@onPreviewKeyEvent false
+
+                if (activePanel != null) {
+                    // Prevent accidental seek with Left/Right while popup list is open
+                    return@onPreviewKeyEvent when (code) {
+                        KeyEvent.KEYCODE_DPAD_LEFT,
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                        else -> false
                     }
                 }
 
-                if (hasError) return@onPreviewKeyEvent false
-
-                // If overlay is hidden, D-pad keys display the controls (Left/Right also seek)
                 if (!showOverlay) {
-                    when (code) {
-                        KeyEvent.KEYCODE_DPAD_UP,
-                        KeyEvent.KEYCODE_DPAD_DOWN,
-                        KeyEvent.KEYCODE_DPAD_CENTER,
-                        KeyEvent.KEYCODE_ENTER,
-                        KeyEvent.KEYCODE_MENU -> {
-                            focusedRow = 1
-                            bumpOverlayTimer()
-                            return@onPreviewKeyEvent true
-                        }
-                        KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            focusedRow = 1
-                            seekBy(-SEEK_STEP_MS)
-                            return@onPreviewKeyEvent true
-                        }
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            focusedRow = 1
-                            seekBy(SEEK_STEP_MS)
-                            return@onPreviewKeyEvent true
-                        }
-                    }
                     return@onPreviewKeyEvent false
                 }
 
                 // Overlay is visible
                 bumpOverlayTimer()
-
-                if (activePanel != null) {
-                    // Let sub-panel handle D-pad navigation among chips
-                    return@onPreviewKeyEvent false
-                }
 
                 when (focusedRow) {
                     1 -> when (code) {
@@ -445,6 +781,22 @@ fun PlayerScreen(
                     useController = false
                     isFocusable = false
                     isFocusableInTouchMode = false
+                    subtitleView?.apply {
+                        visibility = View.VISIBLE
+                        setApplyEmbeddedStyles(false)
+                        setApplyEmbeddedFontSizes(false)
+                        setStyle(
+                            CaptionStyleCompat(
+                                0xFFFFFFFF.toInt(),
+                                0x80000000.toInt(),
+                                0x00000000,
+                                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                0xFF000000.toInt(),
+                                null
+                            )
+                        )
+                        setFractionalTextSize(0.055f)
+                    }
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -523,7 +875,7 @@ fun PlayerScreen(
             }
         }
 
-        // Top & Bottom TV Remote OSD (auto-hides after timeout)
+        // Top & Bottom TV Remote OSD (auto-hides on Play after timeout; stays visible when Paused)
         AnimatedVisibility(
             visible = showOverlay && !hasError,
             enter = fadeIn(),
@@ -536,11 +888,12 @@ fun PlayerScreen(
                     .padding(32.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Top Header Bar (clickable Back for pointer/touch, non-focusable for D-pad so Up/Down stay on rows 1 & 2)
+                // Top Header Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .pointerInput(Unit) { detectTapGestures { bumpOverlayTimer() } }
                         .padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -561,7 +914,9 @@ fun PlayerScreen(
                             text = title,
                             color = Color.White,
                             style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     session?.let { s ->
@@ -574,171 +929,14 @@ fun PlayerScreen(
                     }
                 }
 
-                // Bottom 2-Row Controls & Sub-panels
+                // Bottom 2-Row Controls
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(16.dp))
+                        .pointerInput(Unit) { detectTapGestures { bumpOverlayTimer() } }
                         .padding(20.dp)
                 ) {
-                    if (activePanel == "MODE") {
-                        Text(
-                            text = stringResource(R.string.player_mode),
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        val modes = listOf(
-                            "AUTO" to R.string.mode_auto,
-                            "DIRECT_PLAY" to R.string.mode_direct_play,
-                            "DIRECT_STREAM" to R.string.mode_direct_stream,
-                            "TRANSCODE" to R.string.mode_transcode
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(modes) { (code, labelRes) ->
-                                val selected = session?.selectedMode == code
-                                TvChoiceChip(
-                                    selected = selected,
-                                    label = stringResource(labelRes),
-                                    onClick = {
-                                        switchModeOrTrack(
-                                            requestedMode = code,
-                                            audioIdx = session?.selectedAudioStreamIndex,
-                                            subRef = session?.selectedSubtitleRef
-                                        )
-                                    }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(16.dp))
-                    } else if (activePanel == "AUDIO") {
-                        Text(
-                            text = stringResource(R.string.player_audio),
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(audioStreams) { stream ->
-                                val label = listOfNotNull(
-                                    stream.language?.uppercase(),
-                                    stream.codec.uppercase(),
-                                    stream.title
-                                ).joinToString(" · ")
-                                val selected = session?.selectedAudioStreamIndex == stream.streamIndex
-                                TvChoiceChip(
-                                    selected = selected,
-                                    label = label,
-                                    onClick = {
-                                        if (session?.protocol == "HLS") {
-                                            switchModeOrTrack(
-                                                requestedMode = session?.selectedMode ?: "TRANSCODE",
-                                                audioIdx = stream.streamIndex,
-                                                subRef = session?.selectedSubtitleRef
-                                            )
-                                        } else {
-                                            val audioGroup = exoPlayer.currentTracks.groups
-                                                .firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.mediaTrackGroup.length > 0 }
-                                            val matchingIndex = audioStreams.indexOfFirst { it.streamIndex == stream.streamIndex }
-                                            if (audioGroup != null && matchingIndex in 0 until audioGroup.mediaTrackGroup.length) {
-                                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                                    .buildUpon()
-                                                    .setOverrideForType(
-                                                        TrackSelectionOverride(audioGroup.mediaTrackGroup, listOf(matchingIndex))
-                                                    )
-                                                    .build()
-                                            }
-                                            session = session?.copy(selectedAudioStreamIndex = stream.streamIndex)
-                                            activePanel = null
-                                            bumpOverlayTimer()
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(16.dp))
-                    } else if (activePanel == "SUB") {
-                        Text(
-                            text = stringResource(R.string.player_subtitles),
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            item {
-                                TvChoiceChip(
-                                    selected = session?.selectedSubtitleRef.isNullOrBlank(),
-                                    label = stringResource(R.string.player_subtitles_off),
-                                    onClick = {
-                                        if (session?.protocol == "HLS") {
-                                            switchModeOrTrack(
-                                                requestedMode = session?.selectedMode ?: "TRANSCODE",
-                                                audioIdx = session?.selectedAudioStreamIndex,
-                                                subRef = ""
-                                            )
-                                        } else {
-                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                                .buildUpon()
-                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                                .build()
-                                            session = session?.copy(selectedSubtitleRef = null)
-                                            activePanel = null
-                                            bumpOverlayTimer()
-                                        }
-                                    }
-                                )
-                            }
-                            items(embeddedSubs) { sub ->
-                                val ref = "embedded:${sub.streamIndex}"
-                                val label = listOfNotNull(
-                                    sub.language?.uppercase(),
-                                    sub.title ?: sub.codec.uppercase()
-                                ).joinToString(" · ")
-                                TvChoiceChip(
-                                    selected = session?.selectedSubtitleRef == ref,
-                                    label = label,
-                                    onClick = {
-                                        if (sub.isBitmapSubtitle && session?.protocol != "HLS") {
-                                            switchModeOrTrack("TRANSCODE", session?.selectedAudioStreamIndex, ref)
-                                        } else if (session?.protocol == "HLS") {
-                                            switchModeOrTrack(session?.selectedMode ?: "TRANSCODE", session?.selectedAudioStreamIndex, ref)
-                                        } else {
-                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                                .buildUpon()
-                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                                .build()
-                                            session = session?.copy(selectedSubtitleRef = ref)
-                                            activePanel = null
-                                            bumpOverlayTimer()
-                                        }
-                                    }
-                                )
-                            }
-                            items(mediaFile.sidecars) { sc ->
-                                val ref = "sidecar:${sc.id}"
-                                val label = listOfNotNull(sc.language?.uppercase(), sc.fileName).joinToString(" · ")
-                                TvChoiceChip(
-                                    selected = session?.selectedSubtitleRef == ref,
-                                    label = label,
-                                    onClick = {
-                                        if (session?.protocol == "HLS") {
-                                            switchModeOrTrack(session?.selectedMode ?: "TRANSCODE", session?.selectedAudioStreamIndex, ref)
-                                        } else {
-                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                                .buildUpon()
-                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                                .build()
-                                            session = session?.copy(selectedSubtitleRef = ref)
-                                            activePanel = null
-                                            bumpOverlayTimer()
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(16.dp))
-                    }
-
                     // ROW 1: Play/Pause + Timeline Tracker Slider + Time Labels
                     val displayPos = if (isScrubbing) scrubPosMs else currentPosMs
                     val safeDur = durationMs.coerceAtLeast(1L)
@@ -762,8 +960,7 @@ fun PlayerScreen(
                                         bumpOverlayTimer()
                                     }
                                 }
-                                .focusProperties { down = modeButtonFocusRequester }
-                                .focusable(),
+                                .focusProperties { down = modeButtonFocusRequester },
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = if (playFocused) Color(0xFF0284C7) else Color(0xFF1E293B),
@@ -792,9 +989,7 @@ fun PlayerScreen(
                             onValueChangeFinished = {
                                 val target = scrubPosMs
                                 isScrubbing = false
-                                exoPlayer.seekTo(target)
-                                currentPosMs = target
-                                bumpOverlayTimer()
+                                seekBy(target - currentPosMs)
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -874,6 +1069,324 @@ fun PlayerScreen(
                 }
             }
         }
+
+        // Centered Modal Popup List for Playback Mode, Audio Track, or Subtitles
+        if (activePanel != null && !hasError) {
+            val sidecarBadgeText = stringResource(R.string.player_sidecar_badge)
+            val bitmapBadgeText = stringResource(R.string.player_bitmap_badge)
+
+            val popupTitle = when (activePanel) {
+                "AUDIO" -> stringResource(R.string.player_select_audio)
+                "SUB" -> stringResource(R.string.player_select_subtitles)
+                else -> stringResource(R.string.player_mode)
+            }
+
+            val options: List<PopupOption> = when (activePanel) {
+                "MODE" -> {
+                    listOf(
+                        "AUTO" to stringResource(R.string.mode_auto),
+                        "DIRECT_PLAY" to stringResource(R.string.mode_direct_play),
+                        "DIRECT_STREAM" to stringResource(R.string.mode_direct_stream),
+                        "TRANSCODE" to stringResource(R.string.mode_transcode)
+                    ).map { (modeCode, label) ->
+                        PopupOption(
+                            id = modeCode,
+                            label = label,
+                            badge = modeCode,
+                            selected = session?.selectedMode == modeCode,
+                            onSelect = {
+                                switchModeOrTrack(
+                                    requestedMode = modeCode,
+                                    audioIdx = session?.selectedAudioStreamIndex,
+                                    subRef = session?.selectedSubtitleRef
+                                )
+                            }
+                        )
+                    }
+                }
+                "AUDIO" -> {
+                    audioStreams.map { stream ->
+                        val label = formatAudioTrackLabel(stream)
+                        PopupOption(
+                            id = "audio:${stream.streamIndex}",
+                            label = label,
+                            badge = stream.channels?.let { "${it}ch" },
+                            selected = session?.selectedAudioStreamIndex == stream.streamIndex,
+                            onSelect = {
+                                if (session?.protocol == "HLS") {
+                                    switchModeOrTrack(
+                                        requestedMode = session?.selectedMode ?: "TRANSCODE",
+                                        audioIdx = stream.streamIndex,
+                                        subRef = session?.selectedSubtitleRef
+                                    )
+                                } else {
+                                    val updated = session?.copy(selectedAudioStreamIndex = stream.streamIndex)
+                                    session = updated
+                                    applySelectedTracks(exoPlayer.currentTracks, updated)
+                                    activePanel = null
+                                    bumpOverlayTimer()
+                                }
+                            }
+                        )
+                    }
+                }
+                "SUB" -> {
+                    val offOpt = PopupOption(
+                        id = "off",
+                        label = stringResource(R.string.player_subtitles_off),
+                        selected = session?.selectedSubtitleRef.isNullOrBlank(),
+                        onSelect = {
+                            if (session?.protocol == "HLS") {
+                                switchModeOrTrack(
+                                    requestedMode = session?.selectedMode ?: "TRANSCODE",
+                                    audioIdx = session?.selectedAudioStreamIndex,
+                                    subRef = ""
+                                )
+                            } else {
+                                val updated = session?.copy(selectedSubtitleRef = null)
+                                session = updated
+                                applySelectedTracks(exoPlayer.currentTracks, updated)
+                                activePanel = null
+                                bumpOverlayTimer()
+                            }
+                        }
+                    )
+                    val embeddedOpts = embeddedSubs.map { sub ->
+                        val ref = "stream:${sub.streamIndex}"
+                        val label = listOfNotNull(
+                            sub.language?.uppercase(),
+                            sub.title ?: sub.codec.uppercase()
+                        ).joinToString(" · ").ifBlank { "Track ${sub.streamIndex}" }
+                        val badge = when {
+                            sub.isBitmapSubtitle -> bitmapBadgeText
+                            sub.isSdh -> "SDH"
+                            else -> sub.codec.uppercase()
+                        }
+                        PopupOption(
+                            id = ref,
+                            label = label,
+                            badge = badge,
+                            selected = session?.selectedSubtitleRef == ref,
+                            onSelect = {
+                                if (sub.isBitmapSubtitle || session?.protocol == "HLS") {
+                                    switchModeOrTrack(
+                                        requestedMode = if (sub.isBitmapSubtitle) "TRANSCODE" else (session?.selectedMode ?: "TRANSCODE"),
+                                        audioIdx = session?.selectedAudioStreamIndex,
+                                        subRef = ref
+                                    )
+                                } else {
+                                    val updated = session?.copy(selectedSubtitleRef = ref)
+                                    session = updated
+                                    applySelectedTracks(exoPlayer.currentTracks, updated)
+                                    activePanel = null
+                                    bumpOverlayTimer()
+                                }
+                            }
+                        )
+                    }
+                    val sidecarOpts = mediaFile.sidecars.map { sc ->
+                        val ref = "sidecar:${sc.id}"
+                        val label = listOfNotNull(sc.language?.uppercase(), sc.fileName).joinToString(" · ")
+                        PopupOption(
+                            id = ref,
+                            label = label,
+                            badge = sidecarBadgeText,
+                            selected = session?.selectedSubtitleRef == ref,
+                            onSelect = {
+                                if (session?.protocol == "HLS") {
+                                    switchModeOrTrack(
+                                        requestedMode = session?.selectedMode ?: "TRANSCODE",
+                                        audioIdx = session?.selectedAudioStreamIndex,
+                                        subRef = ref
+                                    )
+                                } else {
+                                    val updated = session?.copy(selectedSubtitleRef = ref)
+                                    session = updated
+                                    applySelectedTracks(exoPlayer.currentTracks, updated)
+                                    activePanel = null
+                                    bumpOverlayTimer()
+                                }
+                            }
+                        )
+                    }
+                    listOf(offOpt) + embeddedOpts + sidecarOpts
+                }
+                else -> emptyList()
+            }
+
+            val firstSelectedIndex = options.indexOfFirst { it.selected }.let { if (it >= 0) it else 0 }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .pointerInput(Unit) {
+                        detectTapGestures {
+                            activePanel = null
+                            bumpOverlayTimer()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(min = 380.dp, max = 580.dp)
+                        .heightIn(max = 460.dp)
+                        .pointerInput(Unit) { detectTapGestures { } },
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFF0F172A),
+                    border = BorderStroke(1.dp, Color(0xFF334155)),
+                    shadowElevation = 24.dp
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = popupTitle,
+                                color = Color.White,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            IconButton(
+                                onClick = {
+                                    activePanel = null
+                                    bumpOverlayTimer()
+                                },
+                                modifier = Modifier.focusProperties { canFocus = false }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = null,
+                                    tint = Color(0xFF94A3B8)
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                        HorizontalDivider(color = Color(0xFF1E293B))
+                        Spacer(Modifier.height(12.dp))
+
+                        if (options.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.player_no_audio_tracks),
+                                color = Color(0xFF94A3B8),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                itemsIndexed(options, key = { _, item -> item.id }) { index, opt ->
+                                    val itemModifier = if (index == firstSelectedIndex) {
+                                        Modifier.focusRequester(popupFocusRequester)
+                                    } else {
+                                        Modifier
+                                    }
+                                    PopupTrackListItem(
+                                        option = opt,
+                                        modifier = itemModifier
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatAudioTrackLabel(stream: MediaStreamModel): String {
+    return listOfNotNull(
+        stream.language?.uppercase(),
+        stream.codec.uppercase().takeIf { it.isNotBlank() },
+        stream.title
+    ).joinToString(" · ").ifBlank { "Audio #${stream.streamIndex}" }
+}
+
+@Composable
+private fun PopupTrackListItem(
+    option: PopupOption,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    Surface(
+        onClick = option.onSelect,
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused },
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            focused -> Color(0xFF1E3A8A)
+            option.selected -> Color(0xFF0F291E)
+            else -> Color(0xFF1E293B)
+        },
+        border = BorderStroke(
+            width = if (focused || option.selected) 2.dp else 1.dp,
+            color = when {
+                focused -> Color(0xFF38BDF8)
+                option.selected -> Color(0xFF22C55E)
+                else -> Color(0xFF334155)
+            }
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = if (option.selected) Icons.Default.RadioButtonChecked else Icons.Default.RadioButtonUnchecked,
+                    contentDescription = null,
+                    tint = if (option.selected) Color(0xFF4ADE80) else Color(0xFF64748B),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = option.label,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!option.badge.isNullOrBlank()) {
+                Spacer(Modifier.width(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xFF0F172A),
+                    border = BorderStroke(1.dp, Color(0xFF334155))
+                ) {
+                    Text(
+                        text = option.badge,
+                        color = Color(0xFF94A3B8),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            } else if (option.selected) {
+                Spacer(Modifier.width(12.dp))
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = Color(0xFF4ADE80),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     }
 }
 
@@ -891,8 +1404,7 @@ private fun TvConfigButton(
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onFocused()
-            }
-            .focusable(),
+            },
         border = if (focused) BorderStroke(2.dp, Color(0xFF38BDF8)) else null,
         colors = ButtonDefaults.buttonColors(
             containerColor = if (focused) Color(0xFF1E3A8A) else Color(0xFF1E293B),
@@ -900,35 +1412,6 @@ private fun TvConfigButton(
         ),
         content = content
     )
-}
-
-@Composable
-private fun TvChoiceChip(
-    selected: Boolean,
-    label: String,
-    onClick: () -> Unit
-) {
-    var focused by remember { mutableStateOf(false) }
-    OutlinedButton(
-        onClick = onClick,
-        modifier = Modifier
-            .onFocusChanged { focused = it.isFocused }
-            .focusable(),
-        border = BorderStroke(
-            width = if (focused || selected) 2.dp else 1.dp,
-            color = when {
-                focused -> Color(0xFF38BDF8)
-                selected -> Color(0xFF22C55E)
-                else -> Color(0xFF475569)
-            }
-        ),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (selected) Color(0xFF0F291E) else Color(0xFF0F172A),
-            contentColor = Color.White
-        )
-    ) {
-        Text(label)
-    }
 }
 
 private fun formatTimeMs(ms: Long): String {

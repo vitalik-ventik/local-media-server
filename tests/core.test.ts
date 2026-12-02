@@ -18,6 +18,8 @@ import {
   decidePlaybackPlan,
 } from '../server/modules/playback/playbackDecision.ts';
 import { DatabaseManager } from '../server/storage/db.ts';
+import { FfmpegManager } from '../server/modules/transcoding/ffmpegManager.ts';
+import { defaultServerConfig } from '../server/config.ts';
 import type { MediaStreamRecord, SubtitleSidecarRecord } from '../server/types.ts';
 
 describe('Filename and path parsing (LIB-005, LIB-006, NFR-003)', () => {
@@ -463,6 +465,26 @@ describe('SQLite migrations and backup (NFR-004, 03 §4)', () => {
     expect(fs.existsSync(backupFile)).toBe(true);
 
     dbManager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe('Subtitle WebVTT conversion and HLS timestamp shifting', () => {
+  it('strips BOM from SRT and shifts WebVTT cue timestamps by HLS start offset', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-sub-test-'));
+    const mgr = new FfmpegManager(() => defaultServerConfig(), tmpDir);
+
+    const srt = '\uFEFF1\r\n00:01:00,000 --> 00:01:04,500\r\nEarlier line\r\n\r\n2\r\n00:10:02,250 --> 00:10:06,750\r\nSynchronized line\r\n';
+    const vtt = mgr.convertSrtToVtt(srt);
+    expect(vtt.startsWith('WEBVTT\n\n')).toBe(true);
+    expect(vtt.includes('\uFEFF')).toBe(false);
+    expect(vtt).toContain('00:10:02.250 --> 00:10:06.750');
+
+    const shifted = mgr.shiftWebVttTimestamps(vtt, 600_000);
+    expect(shifted).not.toContain('Earlier line');
+    expect(shifted).toContain('00:00:02.250 --> 00:00:06.750');
+    expect(shifted).toContain('Synchronized line');
+
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
