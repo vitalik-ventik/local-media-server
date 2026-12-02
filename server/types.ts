@@ -72,6 +72,7 @@ export interface ServerConfig {
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   adminPin: string;
   bindWarningAcknowledged: boolean;
+  uiLanguage: 'en' | 'ru' | 'uk';
 }
 
 export interface ClientCapabilityProfile {

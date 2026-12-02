@@ -18,6 +18,7 @@ import {
 } from '../types/api.ts';
 import {
   detectInitialLocale,
+  saveLocale,
   TV_TRANSLATIONS,
   type AppLocale,
 } from '../i18n/translations.ts';
@@ -53,13 +54,20 @@ const ANDROID_TV_CAPABILITY = {
 };
 
 interface TvPlayerAppProps {
+  locale?: AppLocale;
+  onChangeLocale?: (next: AppLocale) => void;
   onOpenAdmin: () => void;
 }
 
-export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({ onOpenAdmin }) => {
+export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
+  locale: externalLocale,
+  onChangeLocale,
+  onOpenAdmin,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const [locale, setLocale] = useState<AppLocale>(() => detectInitialLocale());
+  const [internalLocale, setInternalLocale] = useState<AppLocale>(() => detectInitialLocale());
+  const locale = externalLocale ?? internalLocale;
   const strings = TV_TRANSLATIONS[locale];
 
   const [section, setSection] = useState<TvSection>('HOME');
@@ -199,8 +207,9 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({ onOpenAdmin }) => {
   }, [detailItem, activePlayback]);
 
   const handleLocaleChange = (next: AppLocale) => {
-    setLocale(next);
-    localStorage.setItem('lms_tv_locale', next);
+    setInternalLocale(next);
+    saveLocale(next);
+    onChangeLocale?.(next);
   };
 
   const openItemDetail = async (item: MediaItemDto) => {

@@ -25,6 +25,10 @@ import {
   type MediaFileDto,
   type MediaItemDto,
 } from '../types/api.ts';
+import {
+  ADMIN_TRANSLATIONS,
+  type AppLocale,
+} from '../i18n/translations.ts';
 import { MediaPoster } from './MediaPoster.tsx';
 
 type AdminTab = 'DASHBOARD' | 'LIBRARIES' | 'MEDIA' | 'OPTIMIZATION' | 'SETTINGS';
@@ -38,6 +42,7 @@ interface ServerInfo {
   activeTranscodes: number;
   maxLiveTranscodes: number;
   tmdbConfigured: boolean;
+  uiLanguage?: AppLocale;
   counts: {
     libraries: number;
     movies: number;
@@ -49,10 +54,18 @@ interface ServerInfo {
 }
 
 interface AdminDashboardProps {
+  locale: AppLocale;
+  onChangeLocale?: (next: AppLocale) => void;
   onOpenTvClient: () => void;
 }
 
-export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }) => {
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  locale,
+  onChangeLocale,
+  onOpenTvClient,
+}) => {
+  const t = ADMIN_TRANSLATIONS[locale];
+
   const [activeTab, setActiveTab] = useState<AdminTab>('DASHBOARD');
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [libraries, setLibraries] = useState<LibraryDto[]>([]);
@@ -139,7 +152,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
     setErrorBanner(null);
     try {
       await apiFetch('/api/v1/admin/sample-library', { method: 'POST' });
-      flashStatus('Sample media library generated and scan queued.');
+      flashStatus(t.messages.sampleCreated);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Sample generation failed.');
@@ -158,7 +171,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
       });
       setNewLibName('');
       setNewLibDesc('');
-      flashStatus('Library created.');
+      flashStatus(t.messages.libraryCreated);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to create library.');
@@ -168,7 +181,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const handleDeleteLibrary = async (libraryId: string) => {
     try {
       await apiFetch(`/api/v1/admin/libraries/${libraryId}`, { method: 'DELETE' });
-      flashStatus('Library configuration removed (source media files untouched).');
+      flashStatus(t.messages.libraryRemoved);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to delete library.');
@@ -193,7 +206,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
       setNewRootPath('');
       setNewRootExcludes('');
       setRootFormLibId(null);
-      flashStatus('Root folder added.');
+      flashStatus(t.messages.rootAdded);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to add root.');
@@ -203,7 +216,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const handleDeleteRoot = async (rootId: string) => {
     try {
       await apiFetch(`/api/v1/admin/roots/${rootId}`, { method: 'DELETE' });
-      flashStatus('Root folder association removed (files on disk untouched).');
+      flashStatus(t.messages.rootRemoved);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to remove root.');
@@ -216,7 +229,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         method: 'POST',
         body: JSON.stringify({ libraryId }),
       });
-      flashStatus('Library scan started.');
+      flashStatus(t.messages.scanStarted);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to start scan.');
@@ -226,7 +239,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const handleCancelJob = async (jobId: string) => {
     try {
       await apiFetch(`/api/v1/admin/jobs/${jobId}/cancel`, { method: 'POST' });
-      flashStatus('Cancellation requested.');
+      flashStatus(t.messages.cancelRequested);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to cancel job.');
@@ -239,7 +252,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         method: 'POST',
       });
       setSelectedFile(res.file);
-      flashStatus('FFprobe re-analysis completed.');
+      flashStatus(t.messages.reprobeDone);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Re-analysis failed.');
@@ -252,7 +265,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         method: 'POST',
         body: JSON.stringify({ mediaFileId: fileId }),
       });
-      flashStatus('Pre-optimization job queued.');
+      flashStatus(t.messages.optimizeQueued);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to queue optimization.');
@@ -262,7 +275,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const handleDeleteOptimized = async (fileId: string) => {
     try {
       await apiFetch(`/api/v1/admin/optimized-files/${fileId}`, { method: 'DELETE' });
-      flashStatus('Generated optimized copy deleted (source file untouched).');
+      flashStatus(t.messages.optimizedDeleted);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to delete optimized file.');
@@ -277,7 +290,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
       );
       setRematchResults(res.results);
       if (!res.configured) {
-        setErrorBanner('TMDB API key is not configured in Settings; you can still edit metadata manually.');
+        setErrorBanner(t.messages.tmdbMissing);
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'TMDB search failed.');
@@ -293,7 +306,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
       });
       setEditingItem(null);
       setRematchResults([]);
-      flashStatus('Metadata rematched and locked against automatic rescans.');
+      flashStatus(t.messages.rematched);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Rematch failed.');
@@ -316,7 +329,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         }),
       });
       setEditingItem(null);
-      flashStatus('Manual metadata corrections saved.');
+      flashStatus(t.messages.manualSaved);
       await loadAll();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to save item metadata.');
@@ -337,9 +350,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
       if (adminPinDraft.trim()) {
         localStorage.setItem('lms_admin_pin', adminPinDraft.trim());
       }
+      if (payload.uiLanguage === 'en' || payload.uiLanguage === 'ru' || payload.uiLanguage === 'uk') {
+        onChangeLocale?.(payload.uiLanguage);
+      }
       setTmdbKeyDraft('');
       setAdminPinDraft('');
-      flashStatus('Server configuration saved.');
+      flashStatus(t.messages.settingsSaved);
       await loadSettings();
       await loadAll();
     } catch (err) {
@@ -365,7 +381,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const handleBackupDb = async () => {
     try {
       const res = await apiFetch<{ backupFileName: string }>('/api/v1/admin/backup', { method: 'POST' });
-      flashStatus(`Database backup created: ${res.backupFileName}`);
+      flashStatus(`${t.messages.backupCreated} ${res.backupFileName}`);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Backup failed.');
     }
@@ -387,20 +403,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
   const optimizeJobs = jobs.filter((j) => j.job_type === 'OPTIMIZE');
   const optimizedFiles = mediaFiles.filter((f) => f.file_kind === 'OPTIMIZED');
 
+  const navItems = [
+    ['DASHBOARD', t.tabs.dashboard, Activity],
+    ['LIBRARIES', t.tabs.libraries, HardDrive],
+    ['MEDIA', t.tabs.media, Film],
+    ['OPTIMIZATION', t.tabs.optimization, Layers],
+    ['SETTINGS', t.tabs.settings, SettingsIcon],
+  ] as const;
+
   return (
     <div className="flex min-h-[calc(100vh-65px)] bg-[#090D16] text-slate-100">
       {/* Left Sidebar Navigation */}
       <aside className="hidden w-60 shrink-0 border-r border-slate-800/80 bg-[#0D1320] p-4 md:flex md:flex-col md:justify-between">
         <nav className="space-y-1">
-          {(
-            [
-              ['DASHBOARD', 'Dashboard', Activity],
-              ['LIBRARIES', 'Libraries & Roots', HardDrive],
-              ['MEDIA', 'Media & Metadata', Film],
-              ['OPTIMIZATION', 'Optimization Queue', Layers],
-              ['SETTINGS', 'Settings & Diagnostics', SettingsIcon],
-            ] as const
-          ).map(([tabKey, label, Icon]) => (
+          {navItems.map(([tabKey, label, Icon]) => (
             <button
               key={tabKey}
               onClick={() => setActiveTab(tabKey)}
@@ -418,13 +434,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
 
         <div className="border-t border-slate-800 pt-4 text-xs text-slate-400 space-y-2">
           <div className="flex justify-between">
-            <span>Active Transcodes</span>
+            <span>{t.sidebar.activeTranscodes}</span>
             <span className="font-mono tabular-nums text-slate-200">
               {serverInfo?.activeTranscodes ?? 0} / {serverInfo?.maxLiveTranscodes ?? 2}
             </span>
           </div>
           <div className="flex justify-between">
-            <span>Connected Clients</span>
+            <span>{t.sidebar.connectedClients}</span>
             <span className="font-mono tabular-nums text-slate-200">{clients.length}</span>
           </div>
         </div>
@@ -435,15 +451,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         <div className="mx-auto max-w-6xl space-y-6">
           {/* Mobile Tab Bar */}
           <div className="flex gap-2 overflow-x-auto pb-2 md:hidden">
-            {(['DASHBOARD', 'LIBRARIES', 'MEDIA', 'OPTIMIZATION', 'SETTINGS'] as const).map((t) => (
+            {navItems.map(([tabKey, label]) => (
               <button
-                key={t}
-                onClick={() => setActiveTab(t)}
+                key={tabKey}
+                onClick={() => setActiveTab(tabKey)}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                  activeTab === t ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400'
+                  activeTab === tabKey ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400'
                 }`}
               >
-                {t}
+                {label}
               </button>
             ))}
           </div>
@@ -469,8 +485,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     {serverInfo?.serverName || 'Local Media Server'}
                   </h1>
                   <p className="mt-1 text-sm text-slate-400">
-                    LAN Endpoint {serverInfo?.host}:{serverInfo?.port} · API v{serverInfo?.apiVersion || '1.0'} ·{' '}
-                    {serverInfo?.tmdbConfigured ? 'TMDB Connected' : 'Offline Metadata Mode'}
+                    {t.dashboard.lanEndpoint} {serverInfo?.host}:{serverInfo?.port} · {t.dashboard.apiLabel} v
+                    {serverInfo?.apiVersion || '1.0'} ·{' '}
+                    {serverInfo?.tmdbConfigured ? t.dashboard.tmdbConnected : t.dashboard.offlineMetadata}
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
@@ -479,14 +496,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap"
                   >
                     <RefreshCw className="h-4 w-4" />
-                    <span>Scan All Libraries</span>
+                    <span>{t.dashboard.scanAllLibraries}</span>
                   </button>
                   <button
                     onClick={onOpenTvClient}
                     className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 whitespace-nowrap"
                   >
                     <Play className="h-4 w-4" />
-                    <span>Open TV Client</span>
+                    <span>{t.dashboard.openTvClient}</span>
                   </button>
                 </div>
               </div>
@@ -495,12 +512,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               {libraries.length === 0 ? (
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-6">
                   <h2 className="font-display text-lg font-semibold text-white">
-                    Configure your first media library
+                    {t.dashboard.onboardingTitle}
                   </h2>
                   <p className="mt-1.5 max-w-2xl text-sm text-slate-400">
-                    Add existing folders from your computer as library roots, or generate a ready-to-play sample
-                    library with real multi-track MP4/MKV videos and external SRT subtitles to test Direct Play,
-                    HLS transcoding, and track preferences immediately.
+                    {t.dashboard.onboardingDesc}
                   </p>
                   <div className="mt-5 flex flex-wrap items-center gap-3">
                     <button
@@ -509,14 +524,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                       className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-60"
                     >
                       <Sparkles className="h-4 w-4" />
-                      <span>{busySample ? 'Generating Sample Media...' : 'Create Sample Media Library'}</span>
+                      <span>{busySample ? t.dashboard.creatingSampleBtn : t.dashboard.createSampleBtn}</span>
                     </button>
                     <button
                       onClick={() => setActiveTab('LIBRARIES')}
                       className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
                     >
                       <FolderPlus className="h-4 w-4" />
-                      <span>Add Custom Folder</span>
+                      <span>{t.dashboard.addCustomFolderBtn}</span>
                     </button>
                   </div>
                 </div>
@@ -525,10 +540,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               {/* KPI Strip */}
               <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
                 {[
-                  ['Movies', serverInfo?.counts.movies ?? 0],
-                  ['Series', serverInfo?.counts.series ?? 0],
-                  ['Indexed Files', serverInfo?.counts.files ?? 0],
-                  ['Active Sessions', sessions.length],
+                  [t.dashboard.kpiMovies, serverInfo?.counts.movies ?? 0],
+                  [t.dashboard.kpiSeries, serverInfo?.counts.series ?? 0],
+                  [t.dashboard.kpiFiles, serverInfo?.counts.files ?? 0],
+                  [t.dashboard.kpiSessions, sessions.length],
                 ].map(([label, val]) => (
                   <div key={String(label)} className="rounded-xl border border-slate-800 bg-[#111827] p-4">
                     <p className="text-xs text-slate-400">{label}</p>
@@ -540,9 +555,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               {/* Active Jobs + Active Playback Sessions */}
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-                  <h2 className="font-display text-base font-semibold text-white">Background Jobs</h2>
+                  <h2 className="font-display text-base font-semibold text-white">{t.dashboard.backgroundJobs}</h2>
                   {jobs.length === 0 ? (
-                    <p className="mt-3 text-sm text-slate-400">No background jobs recorded yet.</p>
+                    <p className="mt-3 text-sm text-slate-400">{t.dashboard.noJobs}</p>
                   ) : (
                     <div className="mt-3 space-y-3">
                       {jobs.slice(0, 6).map((job) => (
@@ -561,7 +576,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                                   className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-0.5 text-xs text-slate-300 hover:bg-slate-800"
                                 >
                                   <Square className="h-3 w-3" />
-                                  <span>Stop</span>
+                                  <span>{t.dashboard.stopBtn}</span>
                                 </button>
                               )}
                             </div>
@@ -575,10 +590,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
 
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
                   <h2 className="font-display text-base font-semibold text-white">
-                    Active Clients & Playback Sessions
+                    {t.dashboard.activeClients}
                   </h2>
                   {sessions.length === 0 && clients.length === 0 ? (
-                    <p className="mt-3 text-sm text-slate-400">No connected clients yet.</p>
+                    <p className="mt-3 text-sm text-slate-400">{t.dashboard.noClients}</p>
                   ) : (
                     <div className="mt-3 space-y-3">
                       {sessions.map((s) => (
@@ -604,16 +619,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
 
               {/* Recent Structured Logs */}
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-                <h2 className="font-display text-base font-semibold text-white">Recent Server Events</h2>
+                <h2 className="font-display text-base font-semibold text-white">{t.dashboard.recentEvents}</h2>
                 <div className="mt-3 overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-800 text-slate-400">
-                        <th className="py-2 pr-4 font-medium">Time</th>
-                        <th className="py-2 pr-4 font-medium">Level</th>
-                        <th className="py-2 pr-4 font-medium">Component</th>
-                        <th className="py-2 pr-4 font-medium">Code</th>
-                        <th className="py-2 font-medium">Message</th>
+                        <th className="py-2 pr-4 font-medium">{t.dashboard.colTime}</th>
+                        <th className="py-2 pr-4 font-medium">{t.dashboard.colLevel}</th>
+                        <th className="py-2 pr-4 font-medium">{t.dashboard.colComponent}</th>
+                        <th className="py-2 pr-4 font-medium">{t.dashboard.colCode}</th>
+                        <th className="py-2 font-medium">{t.dashboard.colMessage}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -650,11 +665,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-2xl font-semibold text-white">Libraries & Roots</h1>
-                  <p className="mt-1 text-sm text-slate-400">
-                    Removing a library or root only removes its server configuration. Source files on disk are
-                    never modified or deleted.
-                  </p>
+                  <h1 className="font-display text-2xl font-semibold text-white">{t.libraries.title}</h1>
+                  <p className="mt-1 text-sm text-slate-400">{t.libraries.subtitle}</p>
                 </div>
                 <div className="flex gap-2">
                   <button
@@ -663,14 +675,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
                   >
                     <Sparkles className="h-4 w-4" />
-                    <span>{busySample ? 'Generating...' : 'Generate Sample Library'}</span>
+                    <span>{busySample ? t.libraries.generating : t.libraries.generateSample}</span>
                   </button>
                   <button
                     onClick={() => handleStartScan()}
                     className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
                   >
                     <RefreshCw className="h-4 w-4" />
-                    <span>Scan All</span>
+                    <span>{t.libraries.scanAll}</span>
                   </button>
                 </div>
               </div>
@@ -681,20 +693,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                 className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-800 bg-[#111827] p-4"
               >
                 <div className="flex-1 min-w-[200px]">
-                  <label className="block text-xs text-slate-400 mb-1">New Library Name</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.libraries.newLibName}</label>
                   <input
                     value={newLibName}
                     onChange={(e) => setNewLibName(e.target.value)}
-                    placeholder="e.g. Family Movies"
+                    placeholder={t.libraries.newLibPlaceholder}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                   />
                 </div>
                 <div className="flex-1 min-w-[200px]">
-                  <label className="block text-xs text-slate-400 mb-1">Description</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.libraries.description}</label>
                   <input
                     value={newLibDesc}
                     onChange={(e) => setNewLibDesc(e.target.value)}
-                    placeholder="Optional notes"
+                    placeholder={t.libraries.descPlaceholder}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -702,7 +714,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   type="submit"
                   className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 whitespace-nowrap"
                 >
-                  Create Library
+                  {t.libraries.createLibrary}
                 </button>
               </form>
 
@@ -726,7 +738,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                         onClick={() => handleCancelJob(j.id)}
                         className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                       >
-                        Cancel
+                        {t.libraries.cancel}
                       </button>
                     </div>
                   ))}
@@ -747,19 +759,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                           onClick={() => setRootFormLibId(rootFormLibId === lib.id ? null : lib.id)}
                           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                         >
-                          Add Root Folder
+                          {t.libraries.addRootFolder}
                         </button>
                         <button
                           onClick={() => handleStartScan(lib.id)}
                           className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
                         >
-                          Scan Library
+                          {t.libraries.scanLibrary}
                         </button>
                         <button
                           onClick={() => handleDeleteLibrary(lib.id)}
                           className="rounded-lg border border-red-500/30 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-950/50"
                         >
-                          Remove
+                          {t.libraries.remove}
                         </button>
                       </div>
                     </div>
@@ -772,7 +784,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                         <input
                           value={newRootPath}
                           onChange={(e) => setNewRootPath(e.target.value)}
-                          placeholder="/path/to/media or D:\Movies"
+                          placeholder={t.libraries.rootPathPlaceholder}
                           className="md:col-span-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                           required
                         />
@@ -781,10 +793,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                           onChange={(e) => setNewRootHint(e.target.value as any)}
                           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                         >
-                          <option value="AUTO">Auto Detect</option>
-                          <option value="MOVIES">Movies</option>
-                          <option value="SERIES">Series</option>
-                          <option value="ANIMATION">Animation / Cartoons</option>
+                          <option value="AUTO">{t.libraries.hintAuto}</option>
+                          <option value="MOVIES">{t.libraries.hintMovies}</option>
+                          <option value="SERIES">{t.libraries.hintSeries}</option>
+                          <option value="ANIMATION">{t.libraries.hintAnimation}</option>
                         </select>
                         <input
                           type="number"
@@ -793,26 +805,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                           value={newRootDepth}
                           onChange={(e) => setNewRootDepth(Number(e.target.value))}
                           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono"
-                          title="Max recursion depth"
+                          title={t.libraries.maxDepthLabel}
                         />
                         <input
                           value={newRootExcludes}
                           onChange={(e) => setNewRootExcludes(e.target.value)}
-                          placeholder="Exclude patterns (comma separated, e.g. Samples, Extras)"
+                          placeholder={t.libraries.excludesPlaceholder}
                           className="md:col-span-3 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                         />
                         <button
                           type="submit"
                           className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
                         >
-                          Save Root
+                          {t.libraries.saveRoot}
                         </button>
                       </form>
                     ) : null}
 
                     {/* Roots Table */}
                     {lib.roots.length === 0 ? (
-                      <p className="text-xs text-slate-400">No root folders configured for this library.</p>
+                      <p className="text-xs text-slate-400">{t.libraries.noRoots}</p>
                     ) : (
                       <div className="divide-y divide-slate-800/70 border-t border-slate-800 pt-2">
                         {lib.roots.map((root) => (
@@ -820,11 +832,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                             <div className="min-w-0">
                               <p className="font-mono text-xs text-slate-200 break-all">{root.path}</p>
                               <p className="mt-0.5 text-xs text-slate-400">
-                                Hint: {root.content_hint} · Max depth: {root.max_depth} ·{' '}
+                                {t.libraries.hintLabel}: {root.content_hint} · {t.libraries.maxDepthLabel}: {root.max_depth} ·{' '}
                                 {root.existsOnDisk ? (
-                                  <span className="text-emerald-400">Accessible</span>
+                                  <span className="text-emerald-400">{t.libraries.accessible}</span>
                                 ) : (
-                                  <span className="text-amber-400">Drive / Folder Unavailable</span>
+                                  <span className="text-amber-400">{t.libraries.unavailable}</span>
                                 )}
                               </p>
                             </div>
@@ -832,7 +844,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                               onClick={() => handleDeleteRoot(root.id)}
                               className="text-xs text-red-400 hover:text-red-300"
                             >
-                              Remove Root
+                              {t.libraries.removeRoot}
                             </button>
                           </div>
                         ))}
@@ -849,10 +861,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-2xl font-semibold text-white">Media & Metadata</h1>
-                  <p className="mt-1 text-sm text-slate-400">
-                    Inspect logical items, FFprobe technical streams, external SRT sidecars, and manual overrides.
-                  </p>
+                  <h1 className="font-display text-2xl font-semibold text-white">{t.media.title}</h1>
+                  <p className="mt-1 text-sm text-slate-400">{t.media.subtitle}</p>
                 </div>
                 <div className="flex items-center gap-2">
                   <div className="relative">
@@ -863,7 +873,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') loadAll();
                       }}
-                      placeholder="Filter files or titles..."
+                      placeholder={t.media.filterPlaceholder}
                       className="rounded-lg border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -871,7 +881,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     onClick={loadAll}
                     className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
                   >
-                    Filter
+                    {t.media.filterBtn}
                   </button>
                 </div>
               </div>
@@ -879,7 +889,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               {/* Logical Items Grid */}
               <div>
                 <h2 className="font-display text-base font-semibold text-white mb-3">
-                  Logical Catalog Items ({mediaItems.length})
+                  {t.media.logicalItems} ({mediaItems.length})
                 </h2>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
                   {mediaItems.map((item) => (
@@ -899,13 +909,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                           <p className="font-display truncate text-sm font-semibold text-white">{item.title}</p>
                           <p className="mt-0.5 text-xs text-slate-400">
                             {item.type}
-                            {item.is_animation ? ' · Animation' : ''}
+                            {item.is_animation ? ` · ${t.media.animationTag}` : ''}
                             {item.year ? ` · ${item.year}` : ''}
                             {' · '}
                             {item.match_status}
                           </p>
                           <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
-                            {item.fileCount} files · {item.optimizedFileCount} optimized
+                            {item.fileCount} {t.media.filesWord} · {item.optimizedFileCount} {t.media.optimizedWord}
                           </p>
                         </div>
                         <div className="flex items-center gap-2 pt-2">
@@ -918,7 +928,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                             className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
                           >
                             <Wrench className="h-3 w-3" />
-                            <span>Edit / Rematch</span>
+                            <span>{t.media.editRematch}</span>
                           </button>
                         </div>
                       </div>
@@ -930,18 +940,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               {/* Physical Files Table */}
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
                 <h2 className="font-display text-base font-semibold text-white mb-3">
-                  Physical Media Files ({mediaFiles.length})
+                  {t.media.physicalFiles} ({mediaFiles.length})
                 </h2>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-800 text-slate-400">
-                        <th className="py-2 pr-4 font-medium">File</th>
-                        <th className="py-2 pr-4 font-medium">Kind</th>
-                        <th className="py-2 pr-4 font-medium">Status</th>
-                        <th className="py-2 pr-4 font-medium">Size</th>
-                        <th className="py-2 pr-4 font-medium">Streams</th>
-                        <th className="py-2 font-medium text-right">Actions</th>
+                        <th className="py-2 pr-4 font-medium">{t.media.colFile}</th>
+                        <th className="py-2 pr-4 font-medium">{t.media.colKind}</th>
+                        <th className="py-2 pr-4 font-medium">{t.media.colStatus}</th>
+                        <th className="py-2 pr-4 font-medium">{t.media.colSize}</th>
+                        <th className="py-2 pr-4 font-medium">{t.media.colStreams}</th>
+                        <th className="py-2 font-medium text-right">{t.media.colActions}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -984,14 +994,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                               onClick={() => setSelectedFile(f)}
                               className="rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800"
                             >
-                              Inspect FFprobe
+                              {t.media.inspectFfprobe}
                             </button>
                             {f.file_kind === 'ORIGINAL' && f.availability === 'AVAILABLE' ? (
                               <button
                                 onClick={() => handleOptimizeFile(f.id)}
                                 className="rounded bg-blue-600/20 border border-blue-500/30 px-2 py-1 text-blue-300 hover:bg-blue-600/30"
                               >
-                                Optimize Copy
+                                {t.media.optimizeCopy}
                               </button>
                             ) : null}
                           </td>
@@ -1008,19 +1018,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
           {activeTab === 'OPTIMIZATION' ? (
             <div className="space-y-6">
               <div>
-                <h1 className="font-display text-2xl font-semibold text-white">Pre-Optimization</h1>
-                <p className="mt-1 text-sm text-slate-400">
-                  Generated H.264 8-bit + AAC copies stored in the separate optimized cache. Source media files
-                  are never altered or deleted.
-                </p>
+                <h1 className="font-display text-2xl font-semibold text-white">{t.optimization.title}</h1>
+                <p className="mt-1 text-sm text-slate-400">{t.optimization.subtitle}</p>
               </div>
 
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-3">
-                <h2 className="font-display text-base font-semibold text-white">Optimization Jobs</h2>
+                <h2 className="font-display text-base font-semibold text-white">{t.optimization.jobsTitle}</h2>
                 {optimizeJobs.length === 0 ? (
-                  <p className="text-sm text-slate-400">
-                    No optimization jobs yet. Queue an optimization from Media & Metadata.
-                  </p>
+                  <p className="text-sm text-slate-400">{t.optimization.noJobs}</p>
                 ) : (
                   <div className="divide-y divide-slate-800/70">
                     {optimizeJobs.map((j) => (
@@ -1030,9 +1035,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                             {j.status} · {j.message}
                           </p>
                           <p className="font-mono text-xs text-slate-400">
-                            Progress: {Math.round(j.progress * 100)}%
+                            {t.optimization.progressLabel}: {Math.round(j.progress * 100)}%
                             {j.result?.optimizedSizeBytes
-                              ? ` · Output ${formatBytes(Number(j.result.optimizedSizeBytes))}`
+                              ? ` · ${t.optimization.outputLabel} ${formatBytes(Number(j.result.optimizedSizeBytes))}`
                               : ''}
                           </p>
                         </div>
@@ -1041,7 +1046,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                             onClick={() => handleCancelJob(j.id)}
                             className="rounded border border-slate-700 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
                           >
-                            Cancel
+                            {t.optimization.cancel}
                           </button>
                         )}
                       </div>
@@ -1052,10 +1057,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
 
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-3">
                 <h2 className="font-display text-base font-semibold text-white">
-                  Generated Optimized Copies ({optimizedFiles.length})
+                  {t.optimization.copiesTitle} ({optimizedFiles.length})
                 </h2>
                 {optimizedFiles.length === 0 ? (
-                  <p className="text-sm text-slate-400">No generated optimized files stored.</p>
+                  <p className="text-sm text-slate-400">{t.optimization.noCopies}</p>
                 ) : (
                   <div className="divide-y divide-slate-800/70">
                     {optimizedFiles.map((f) => (
@@ -1063,7 +1068,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                         <div className="min-w-0">
                           <p className="font-medium text-white truncate">{f.file_name}</p>
                           <p className="font-mono text-xs text-slate-400 truncate">
-                            {formatBytes(f.file_size)} · Derived from {f.derived_from_media_file_id?.slice(0, 8)} ·{' '}
+                            {formatBytes(f.file_size)} · {t.optimization.derivedFrom} {f.derived_from_media_file_id?.slice(0, 8)} ·{' '}
                             {f.file_path}
                           </p>
                         </div>
@@ -1072,7 +1077,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                           className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-950/50 whitespace-nowrap"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          <span>Delete Optimized Copy</span>
+                          <span>{t.optimization.deleteCopy}</span>
                         </button>
                       </div>
                     ))}
@@ -1087,12 +1092,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-2xl font-semibold text-white">
-                    Server Settings & Diagnostics
-                  </h1>
-                  <p className="mt-1 text-sm text-slate-400">
-                    Configure worker concurrency, FFmpeg/FFprobe binaries, TMDB credentials, and backups.
-                  </p>
+                  <h1 className="font-display text-2xl font-semibold text-white">{t.settings.title}</h1>
+                  <p className="mt-1 text-sm text-slate-400">{t.settings.subtitle}</p>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -1100,14 +1101,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
                   >
                     <Database className="h-4 w-4" />
-                    <span>Backup SQLite</span>
+                    <span>{t.settings.backupSqlite}</span>
                   </button>
                   <button
                     onClick={handleDownloadDiagnostics}
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
                   >
                     <Download className="h-4 w-4" />
-                    <span>Export Diagnostics</span>
+                    <span>{t.settings.exportDiagnostics}</span>
                   </button>
                 </div>
               </div>
@@ -1117,7 +1118,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                 className="grid grid-cols-1 gap-5 rounded-xl border border-slate-800 bg-[#111827] p-6 md:grid-cols-2"
               >
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Server Display Name</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.uiLanguageLabel}</label>
+                  <select
+                    value={settings.uiLanguage || locale}
+                    onChange={(e) => {
+                      const next = e.target.value as AppLocale;
+                      setSettings({ ...settings, uiLanguage: next });
+                      onChangeLocale?.(next);
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="en">English</option>
+                    <option value="ru">Русский</option>
+                    <option value="uk">Українська</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.serverDisplayName}</label>
                   <input
                     value={settings.serverName}
                     onChange={(e) => setSettings({ ...settings, serverName: e.target.value })}
@@ -1125,7 +1142,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Max Live Transcodes</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.maxLiveTranscodes}</label>
                   <input
                     type="number"
                     min={1}
@@ -1136,37 +1153,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">FFmpeg Binary Path</label>
-                  <input
-                    value={settings.ffmpegPath}
-                    onChange={(e) => setSettings({ ...settings, ffmpegPath: e.target.value })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">FFprobe Binary Path</label>
-                  <input
-                    value={settings.ffprobePath}
-                    onChange={(e) => setSettings({ ...settings, ffprobePath: e.target.value })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    TMDB API Key ({settings.tmdbConfigured ? 'Configured' : 'Not configured'})
-                  </label>
-                  <input
-                    type="password"
-                    value={tmdbKeyDraft}
-                    onChange={(e) => setTmdbKeyDraft(e.target.value)}
-                    placeholder="Enter new TMDB v3 API key to update"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Completion Threshold (0.50 - 0.99)
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.completionThreshold}</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1178,36 +1165,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Optimization Mode</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.ffmpegPath}</label>
+                  <input
+                    value={settings.ffmpegPath}
+                    onChange={(e) => setSettings({ ...settings, ffmpegPath: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.ffprobePath}</label>
+                  <input
+                    value={settings.ffprobePath}
+                    onChange={(e) => setSettings({ ...settings, ffprobePath: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    {t.settings.tmdbApiKey} ({settings.tmdbConfigured ? t.settings.configured : t.settings.notConfigured})
+                  </label>
+                  <input
+                    type="password"
+                    value={tmdbKeyDraft}
+                    onChange={(e) => setTmdbKeyDraft(e.target.value)}
+                    placeholder={t.settings.tmdbPlaceholder}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.optimizationMode}</label>
                   <select
                     value={settings.optimizationMode}
                     onChange={(e) => setSettings({ ...settings, optimizationMode: e.target.value })}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
-                    <option value="OFF">Off</option>
-                    <option value="MANUAL">Manual (Recommended)</option>
-                    <option value="AUTO_IF_NEEDED">Automatic when needed</option>
+                    <option value="OFF">{t.settings.optOff}</option>
+                    <option value="MANUAL">{t.settings.optManual}</option>
+                    <option value="AUTO_IF_NEEDED">{t.settings.optAuto}</option>
                   </select>
                 </div>
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
-                    Optional Admin PIN ({settings.adminPinConfigured ? 'Protected' : 'Disabled'})
+                    {t.settings.adminPin} ({settings.adminPinConfigured ? t.settings.pinProtected : t.settings.pinDisabled})
                   </label>
                   <input
                     type="password"
                     value={adminPinDraft}
                     onChange={(e) => setAdminPinDraft(e.target.value)}
-                    placeholder="Leave blank to keep unchanged"
+                    placeholder={t.settings.pinPlaceholder}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>
 
                 {pathsInfo ? (
                   <div className="md:col-span-2 border-t border-slate-800 pt-4 text-xs text-slate-400 space-y-1 font-mono">
-                    <p>Database: {pathsInfo.databaseFile}</p>
-                    <p>Optimized Cache: {pathsInfo.optimizedDir}</p>
-                    <p>Transcode Temp: {pathsInfo.transcodeSessionsDir}</p>
-                    <p>Backups: {pathsInfo.backupsDir}</p>
+                    <p>{t.settings.dbLabel}: {pathsInfo.databaseFile}</p>
+                    <p>{t.settings.optCacheLabel}: {pathsInfo.optimizedDir}</p>
+                    <p>{t.settings.tempLabel}: {pathsInfo.transcodeSessionsDir}</p>
+                    <p>{t.settings.backupsLabel}: {pathsInfo.backupsDir}</p>
                   </div>
                 ) : null}
 
@@ -1217,7 +1232,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                     className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white hover:bg-blue-500"
                   >
                     <Sliders className="h-4 w-4" />
-                    <span>Save Server Settings</span>
+                    <span>{t.settings.saveSettings}</span>
                   </button>
                 </div>
               </form>
@@ -1240,30 +1255,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   onClick={() => handleReanalyzeFile(selectedFile.id)}
                   className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                 >
-                  Re-probe
+                  {t.modals.reprobe}
                 </button>
                 <button
                   onClick={() => setSelectedFile(null)}
                   className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700"
                 >
-                  Close
+                  {t.modals.close}
                 </button>
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-3 text-xs border-y border-slate-800 py-3">
               <div>
-                <span className="text-slate-400">Container: </span>
+                <span className="text-slate-400">{t.modals.container}: </span>
                 <span className="font-mono text-white">{selectedFile.container || 'unknown'}</span>
               </div>
               <div>
-                <span className="text-slate-400">Duration: </span>
+                <span className="text-slate-400">{t.modals.duration}: </span>
                 <span className="font-mono tabular-nums text-white">
                   {selectedFile.duration_seconds ? `${selectedFile.duration_seconds.toFixed(1)}s` : '—'}
                 </span>
               </div>
               <div>
-                <span className="text-slate-400">Kind: </span>
+                <span className="text-slate-400">{t.modals.kind}: </span>
                 <span className="font-mono text-white">{selectedFile.file_kind}</span>
               </div>
             </div>
@@ -1272,10 +1287,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
               <thead>
                 <tr className="border-b border-slate-800 text-slate-400">
                   <th className="py-2 pr-3">#</th>
-                  <th className="py-2 pr-3">Type</th>
-                  <th className="py-2 pr-3">Codec</th>
-                  <th className="py-2 pr-3">Lang</th>
-                  <th className="py-2 pr-3">Details</th>
+                  <th className="py-2 pr-3">{t.modals.colType}</th>
+                  <th className="py-2 pr-3">{t.modals.colCodec}</th>
+                  <th className="py-2 pr-3">{t.modals.colLang}</th>
+                  <th className="py-2 pr-3">{t.modals.colDetails}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
@@ -1302,7 +1317,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
 
             {selectedFile.sidecars.length > 0 ? (
               <div className="pt-2">
-                <p className="text-xs font-medium text-slate-300 mb-1">External Subtitle Sidecars</p>
+                <p className="text-xs font-medium text-slate-300 mb-1">{t.modals.sidecarsTitle}</p>
                 <ul className="space-y-1 text-xs font-mono text-slate-400">
                   {selectedFile.sidecars.map((sc) => (
                     <li key={sc.id}>
@@ -1321,19 +1336,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-5">
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-semibold text-white">Edit & Rematch Metadata</h3>
+              <h3 className="font-display text-lg font-semibold text-white">{t.modals.editTitle}</h3>
               <button
                 onClick={() => setEditingItem(null)}
                 className="rounded bg-slate-800 px-3 py-1 text-xs text-white hover:bg-slate-700"
               >
-                Close
+                {t.modals.close}
               </button>
             </div>
 
             <form onSubmit={handleSaveManualItem} className="space-y-3">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <div className="md:col-span-2">
-                  <label className="block text-xs text-slate-400 mb-1">Title</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.modals.fieldTitle}</label>
                   <input
                     value={editingItem.title}
                     onChange={(e) => setEditingItem({ ...editingItem, title: e.target.value })}
@@ -1341,7 +1356,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Year</label>
+                  <label className="block text-xs text-slate-400 mb-1">{t.modals.fieldYear}</label>
                   <input
                     type="number"
                     value={editingItem.year || ''}
@@ -1353,7 +1368,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Overview</label>
+                <label className="block text-xs text-slate-400 mb-1">{t.modals.fieldOverview}</label>
                 <textarea
                   rows={3}
                   value={editingItem.overview}
@@ -1367,20 +1382,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   checked={editingItem.is_animation}
                   onChange={(e) => setEditingItem({ ...editingItem, is_animation: e.target.checked })}
                 />
-                <span>Include in Cartoons / Animation</span>
+                <span>{t.modals.includeCartoons}</span>
               </label>
               <div className="flex justify-end">
                 <button
                   type="submit"
                   className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
                 >
-                  Save Manual Correction
+                  {t.modals.saveManual}
                 </button>
               </div>
             </form>
 
             <div className="border-t border-slate-800 pt-4 space-y-3">
-              <p className="text-xs font-medium text-slate-300">Search TMDB Provider</p>
+              <p className="text-xs font-medium text-slate-300">{t.modals.searchTmdbProvider}</p>
               <div className="flex gap-2">
                 <input
                   value={rematchQuery}
@@ -1391,7 +1406,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                   onClick={handleTmdbSearch}
                   className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm text-white hover:bg-slate-800"
                 >
-                  Search TMDB
+                  {t.modals.searchTmdbBtn}
                 </button>
               </div>
               {rematchResults.length > 0 ? (
@@ -1411,7 +1426,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onOpenTvClient }
                         onClick={() => handleApplyRematch(r.tmdbId)}
                         className="rounded bg-blue-600 px-2.5 py-1 text-white hover:bg-blue-500 shrink-0 ml-3"
                       >
-                        Select
+                        {t.modals.selectBtn}
                       </button>
                     </div>
                   ))}

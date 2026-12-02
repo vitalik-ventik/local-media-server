@@ -113,6 +113,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       activeTranscodes: ffmpegManager.getActiveTranscodeCount(),
       maxLiveTranscodes: cfg.maxLiveTranscodes,
       tmdbConfigured: tmdbProvider.isConfigured(),
+      uiLanguage: cfg.uiLanguage || 'en',
       supportedLocales: ['en', 'ru', 'uk'],
       counts,
     });

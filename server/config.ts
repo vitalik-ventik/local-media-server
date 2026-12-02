@@ -93,6 +93,7 @@ export function defaultServerConfig(): ServerConfig {
     logLevel: 'info',
     adminPin: process.env.ADMIN_PIN || '',
     bindWarningAcknowledged: false,
+    uiLanguage: 'en',
   };
 }
 
@@ -192,6 +193,9 @@ export class ConfigManager {
     }
     if (next.completionThreshold < 0.5 || next.completionThreshold > 0.99) {
       throw new Error('completionThreshold must be between 0.5 and 0.99.');
+    }
+    if (!['en', 'ru', 'uk'].includes(next.uiLanguage)) {
+      next.uiLanguage = 'en';
     }
 
     this.config = next;

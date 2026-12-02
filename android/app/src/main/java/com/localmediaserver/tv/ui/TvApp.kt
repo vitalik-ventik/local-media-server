@@ -217,12 +217,14 @@ fun TvApp(
                         onStartPlayback = { req -> activePlayback = req }
                     )
                 } else {
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 36.dp, vertical = 24.dp)
-            ) {
+                    BackHandler(enabled = activeTab != TvTab.HOME) {
+                        activeTab = TvTab.HOME
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 36.dp, vertical = 24.dp)
+                    ) {
                 // Top Bar with Navigation Tabs + Update Notification Pill
                 Row(
                     modifier = Modifier.fillMaxWidth(),

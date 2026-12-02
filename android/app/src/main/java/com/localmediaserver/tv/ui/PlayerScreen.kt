@@ -1,15 +1,20 @@
 package com.localmediaserver.tv.ui
 
 import android.net.Uri
+import android.view.KeyEvent
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -22,8 +27,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +57,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+private const val SEEK_STEP_MS = 10_000L
+private const val OSD_HIDE_TIMEOUT_MS = 5_000L
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -68,12 +83,43 @@ fun PlayerScreen(
     var hasError by remember { mutableStateOf(false) }
     var errorDetail by remember { mutableStateOf<String?>(null) }
     var showOverlay by remember { mutableStateOf(true) }
+    var interactionNonce by remember { mutableIntStateOf(0) }
     var activePanel by remember { mutableStateOf<String?>(null) } // "MODE" | "AUDIO" | "SUB"
+    var focusedRow by remember { mutableIntStateOf(1) } // 1 = Play/Pause + Tracker Row, 2 = Config Row
     var currentPosMs by remember { mutableLongStateOf(initialPositionMs) }
     var durationMs by remember { mutableLongStateOf(((mediaFile.durationSeconds ?: 0.0) * 1000).toLong()) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubPosMs by remember { mutableLongStateOf(0L) }
+
+    val rootFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val modeButtonFocusRequester = remember { FocusRequester() }
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build()
+    }
+
+    fun bumpOverlayTimer() {
+        showOverlay = true
+        interactionNonce++
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val basePos = if (exoPlayer.currentPosition >= 0) exoPlayer.currentPosition else currentPosMs
+        val maxDur = exoPlayer.duration.takeIf { it > 0 } ?: durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE
+        val target = (basePos + deltaMs).coerceIn(0L, maxDur)
+        exoPlayer.seekTo(target)
+        currentPosMs = target
+        bumpOverlayTimer()
+    }
+
+    fun togglePlayPause() {
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+        } else {
+            exoPlayer.play()
+        }
+        bumpOverlayTimer()
     }
 
     fun applyMediaSource(s: PlaybackSessionModel) {
@@ -138,6 +184,7 @@ fun PlayerScreen(
                 applyMediaSource(updated)
                 isSwitching = false
                 activePanel = null
+                bumpOverlayTimer()
             }.onFailure { err ->
                 isSwitching = false
                 hasError = true
@@ -160,6 +207,7 @@ fun PlayerScreen(
             session = created
             applyMediaSource(created)
             isSwitching = false
+            bumpOverlayTimer()
         }.onFailure { err ->
             isSwitching = false
             hasError = true
@@ -167,10 +215,35 @@ fun PlayerScreen(
         }
     }
 
+    // Auto-hide OSD overlay after inactivity timeout while playing
+    LaunchedEffect(showOverlay, isPlaying, activePanel, hasError, isSwitching, interactionNonce) {
+        if (showOverlay && isPlaying && activePanel == null && !hasError && !isSwitching) {
+            delay(OSD_HIDE_TIMEOUT_MS)
+            showOverlay = false
+        }
+    }
+
+    // Manage focus deterministically when OSD opens/closes
+    LaunchedEffect(showOverlay, hasError, activePanel) {
+        if (!hasError && activePanel == null) {
+            if (showOverlay) {
+                focusedRow = 1
+                runCatching { playPauseFocusRequester.requestFocus() }
+            } else {
+                runCatching { rootFocusRequester.requestFocus() }
+            }
+        }
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing) {
+                    showOverlay = true
+                } else {
+                    interactionNonce++
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -197,14 +270,18 @@ fun PlayerScreen(
         }
     }
 
+    // Smooth timeline tracker updates + periodic server progress sync
     LaunchedEffect(exoPlayer, session) {
+        var lastServerSyncAt = 0L
         while (true) {
-            delay(5000)
+            delay(500)
             val pos = exoPlayer.currentPosition
             val dur = exoPlayer.duration
-            if (pos > 0) currentPosMs = pos
+            if (pos >= 0 && !isScrubbing) currentPosMs = pos
             if (dur > 0) durationMs = dur
-            if (exoPlayer.isPlaying && pos > 0) {
+            val now = System.currentTimeMillis()
+            if (exoPlayer.isPlaying && pos > 0 && now - lastServerSyncAt >= 10_000L) {
+                lastServerSyncAt = now
                 runCatching {
                     api.saveProgress(clientId, mediaItemId, episodeId, pos, dur.coerceAtLeast(0L))
                 }
@@ -213,10 +290,17 @@ fun PlayerScreen(
     }
 
     BackHandler {
-        if (activePanel != null) {
-            activePanel = null
-        } else {
-            onClose()
+        when {
+            activePanel != null -> {
+                activePanel = null
+                bumpOverlayTimer()
+            }
+            showOverlay -> {
+                showOverlay = false
+            }
+            else -> {
+                onClose()
+            }
         }
     }
 
@@ -231,12 +315,136 @@ fun PlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(rootFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) {
+                    return@onPreviewKeyEvent false
+                }
+                val code = keyEvent.nativeKeyEvent.keyCode
+
+                // Global USB keyboard & remote media transport keys
+                when (code) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_SPACE,
+                    KeyEvent.KEYCODE_P -> {
+                        togglePlayPause()
+                        return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                        exoPlayer.play()
+                        bumpOverlayTimer()
+                        return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                        exoPlayer.pause()
+                        bumpOverlayTimer()
+                        return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_REWIND,
+                    KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD -> {
+                        seekBy(-SEEK_STEP_MS)
+                        return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                    KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> {
+                        seekBy(SEEK_STEP_MS)
+                        return@onPreviewKeyEvent true
+                    }
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        when {
+                            activePanel != null -> {
+                                activePanel = null
+                                bumpOverlayTimer()
+                            }
+                            showOverlay -> {
+                                showOverlay = false
+                            }
+                            else -> onClose()
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                }
+
+                if (hasError) return@onPreviewKeyEvent false
+
+                // If overlay is hidden, D-pad keys display the controls (Left/Right also seek)
+                if (!showOverlay) {
+                    when (code) {
+                        KeyEvent.KEYCODE_DPAD_UP,
+                        KeyEvent.KEYCODE_DPAD_DOWN,
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_MENU -> {
+                            focusedRow = 1
+                            bumpOverlayTimer()
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            focusedRow = 1
+                            seekBy(-SEEK_STEP_MS)
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            focusedRow = 1
+                            seekBy(SEEK_STEP_MS)
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
+
+                // Overlay is visible
+                bumpOverlayTimer()
+
+                if (activePanel != null) {
+                    // Let sub-panel handle D-pad navigation among chips
+                    return@onPreviewKeyEvent false
+                }
+
+                when (focusedRow) {
+                    1 -> when (code) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            seekBy(-SEEK_STEP_MS)
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            seekBy(SEEK_STEP_MS)
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            focusedRow = 2
+                            runCatching { modeButtonFocusRequester.requestFocus() }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> true
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER -> {
+                            togglePlayPause()
+                            true
+                        }
+                        else -> false
+                    }
+                    2 -> when (code) {
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            focusedRow = 1
+                            runCatching { playPauseFocusRequester.requestFocus() }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> true
+                        else -> false
+                    }
+                    else -> false
+                }
+            }
     ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     player = exoPlayer
                     useController = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -315,15 +523,20 @@ fun PlayerScreen(
             }
         }
 
-        // Top & Bottom TV Remote OSD
-        if (showOverlay && !hasError) {
+        // Top & Bottom TV Remote OSD (auto-hides after timeout)
+        AnimatedVisibility(
+            visible = showOverlay && !hasError,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(32.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Top Header Bar
+                // Top Header Bar (clickable Back for pointer/touch, non-focusable for D-pad so Up/Down stay on rows 1 & 2)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -333,7 +546,12 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TvButton(onClick = onClose) {
+                        OutlinedButton(
+                            onClick = onClose,
+                            modifier = Modifier.focusProperties { canFocus = false },
+                            border = BorderStroke(1.dp, Color(0xFF475569)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                        ) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.btn_back))
@@ -356,11 +574,11 @@ fun PlayerScreen(
                     }
                 }
 
-                // Bottom Controls & Sub-panels
+                // Bottom 2-Row Controls & Sub-panels
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
+                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(16.dp))
                         .padding(20.dp)
                 ) {
                     if (activePanel == "MODE") {
@@ -432,6 +650,7 @@ fun PlayerScreen(
                                             }
                                             session = session?.copy(selectedAudioStreamIndex = stream.streamIndex)
                                             activePanel = null
+                                            bumpOverlayTimer()
                                         }
                                     }
                                 )
@@ -464,6 +683,7 @@ fun PlayerScreen(
                                                 .build()
                                             session = session?.copy(selectedSubtitleRef = null)
                                             activePanel = null
+                                            bumpOverlayTimer()
                                         }
                                     }
                                 )
@@ -489,6 +709,7 @@ fun PlayerScreen(
                                                 .build()
                                             session = session?.copy(selectedSubtitleRef = ref)
                                             activePanel = null
+                                            bumpOverlayTimer()
                                         }
                                     }
                                 )
@@ -509,6 +730,7 @@ fun PlayerScreen(
                                                 .build()
                                             session = session?.copy(selectedSubtitleRef = ref)
                                             activePanel = null
+                                            bumpOverlayTimer()
                                         }
                                     }
                                 )
@@ -517,47 +739,136 @@ fun PlayerScreen(
                         Spacer(Modifier.height(16.dp))
                     }
 
-                    // Action Buttons Row
+                    // ROW 1: Play/Pause + Timeline Tracker Slider + Time Labels
+                    val displayPos = if (isScrubbing) scrubPosMs else currentPosMs
+                    val safeDur = durationMs.coerceAtLeast(1L)
+                    val progressFraction = (displayPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            TvButton(onClick = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            }) {
-                                Icon(
-                                    if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = null
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(formatTimeMs(currentPosMs) + " / " + formatTimeMs(durationMs))
-                            }
+                        var playFocused by remember { mutableStateOf(false) }
+                        FilledIconButton(
+                            onClick = { togglePlayPause() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .focusRequester(playPauseFocusRequester)
+                                .onFocusChanged {
+                                    playFocused = it.isFocused
+                                    if (it.isFocused) {
+                                        focusedRow = 1
+                                        bumpOverlayTimer()
+                                    }
+                                }
+                                .focusProperties { down = modeButtonFocusRequester }
+                                .focusable(),
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = if (playFocused) Color(0xFF0284C7) else Color(0xFF1E293B),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = null
+                            )
+                        }
 
-                            TvButton(onClick = {
+                        Text(
+                            text = formatTimeMs(displayPos),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+
+                        Slider(
+                            value = progressFraction,
+                            onValueChange = { frac ->
+                                isScrubbing = true
+                                scrubPosMs = (frac * safeDur).toLong()
+                                bumpOverlayTimer()
+                            },
+                            onValueChangeFinished = {
+                                val target = scrubPosMs
+                                isScrubbing = false
+                                exoPlayer.seekTo(target)
+                                currentPosMs = target
+                                bumpOverlayTimer()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusProperties { canFocus = false },
+                            colors = SliderDefaults.colors(
+                                thumbColor = if (focusedRow == 1) Color(0xFF38BDF8) else Color.White,
+                                activeTrackColor = Color(0xFF38BDF8),
+                                inactiveTrackColor = Color(0xFF334155)
+                            )
+                        )
+
+                        Text(
+                            text = formatTimeMs(durationMs),
+                            color = Color(0xFF94A3B8),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // ROW 2: Configuration Buttons (Mode, Audio, Subtitles)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        TvConfigButton(
+                            modifier = Modifier
+                                .focusRequester(modeButtonFocusRequester)
+                                .focusProperties { up = playPauseFocusRequester },
+                            onFocused = {
+                                focusedRow = 2
+                                bumpOverlayTimer()
+                            },
+                            onClick = {
                                 activePanel = if (activePanel == "MODE") null else "MODE"
-                            }) {
-                                Icon(Icons.Default.Settings, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.player_mode))
+                                bumpOverlayTimer()
                             }
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.player_mode))
+                        }
 
-                            TvButton(onClick = {
+                        TvConfigButton(
+                            modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                            onFocused = {
+                                focusedRow = 2
+                                bumpOverlayTimer()
+                            },
+                            onClick = {
                                 activePanel = if (activePanel == "AUDIO") null else "AUDIO"
-                            }) {
-                                Icon(Icons.Default.VolumeUp, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.player_audio))
+                                bumpOverlayTimer()
                             }
+                        ) {
+                            Icon(Icons.Default.VolumeUp, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.player_audio))
+                        }
 
-                            TvButton(onClick = {
+                        TvConfigButton(
+                            modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                            onFocused = {
+                                focusedRow = 2
+                                bumpOverlayTimer()
+                            },
+                            onClick = {
                                 activePanel = if (activePanel == "SUB") null else "SUB"
-                            }) {
-                                Icon(Icons.Default.ClosedCaption, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.player_subtitles))
+                                bumpOverlayTimer()
                             }
+                        ) {
+                            Icon(Icons.Default.ClosedCaption, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.player_subtitles))
                         }
                     }
                 }
@@ -567,15 +878,20 @@ fun PlayerScreen(
 }
 
 @Composable
-private fun TvButton(
+private fun TvConfigButton(
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit,
     onClick: () -> Unit,
     content: @Composable RowScope.() -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
     Button(
         onClick = onClick,
-        modifier = Modifier
-            .onFocusChanged { focused = it.isFocused }
+        modifier = modifier
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
             .focusable(),
         border = if (focused) BorderStroke(2.dp, Color(0xFF38BDF8)) else null,
         colors = ButtonDefaults.buttonColors(
@@ -620,5 +936,9 @@ private fun formatTimeMs(ms: Long): String {
     val h = totalSec / 3600
     val m = (totalSec % 3600) / 60
     val s = totalSec % 60
-    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    return if (h > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(Locale.US, "%02d:%02d", m, s)
+    }
 }
