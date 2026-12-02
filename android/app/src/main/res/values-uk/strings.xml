@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Local Media Server TV</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Головна</string>
+    <string name="nav_movies">Фільми</string>
+    <string name="nav_series">Серіали</string>
+    <string name="nav_cartoons">Мультфільми</string>
+    <string name="nav_search">Пошук</string>
+    <string name="nav_settings">Налаштування</string>
+
+    <!-- Server Connection -->
+    <string name="server_connect_title">Підключення до медіасервера</string>
+    <string name="server_url_label">Адреса сервера (наприклад, http://192.168.1.50:3000)</string>
+    <string name="server_connect_btn">Підключити</string>
+    <string name="server_discover_btn">Знайти в локальній мережі</string>
+    <string name="server_discovering">Пошук сервера в мережі…</string>
+    <string name="server_connected">Підключено до %1$s</string>
+    <string name="server_unreachable">Сервер недоступний. Перевірте адресу та Wi-Fi.</string>
+
+    <!-- Home & Browsing -->
+    <string name="section_continue_watching">Продовжити перегляд</string>
+    <string name="section_catalog">Каталог бібліотеки</string>
+    <string name="search_hint">Пошук фільмів, серіалів або мультфільмів…</string>
+    <string name="empty_catalog">На сервері ще немає проіндексованих медіафайлів.</string>
+    <string name="btn_back">Назад</string>
+    <string name="btn_play">Дивитися</string>
+    <string name="btn_resume">Продовжити</string>
+    <string name="btn_next_episode">Наступна серія</string>
+    <string name="label_season_n">Сезон %1$d</string>
+    <string name="label_episode_n">E%1$02d · %2$s</string>
+    <string name="label_version">Версія</string>
+    <string name="label_original">Оригінал</string>
+    <string name="label_optimized">Оптимізована</string>
+
+    <!-- Player & Modes -->
+    <string name="player_mode">Режим відтворення</string>
+    <string name="mode_auto">Автоматично</string>
+    <string name="mode_direct_play">Оригінал (Direct Play)</string>
+    <string name="mode_direct_stream">Прямий потік (Remux)</string>
+    <string name="mode_transcode">Транскодування на льоту</string>
+    <string name="player_audio">Аудіо</string>
+    <string name="player_subtitles">Субтитри</string>
+    <string name="player_subtitles_off">Вимкнено</string>
+    <string name="player_switching">Підготовка транскодованого потоку з поточної позиції…</string>
+    <string name="player_error">Не вдалося відтворити у вибраному режимі.</string>
+    <string name="player_switch_transcode">Перемкнути на транскодування</string>
+
+    <!-- Settings & Localization -->
+    <string name="settings_title">Налаштування</string>
+    <string name="settings_ui_language">Мова інтерфейсу</string>
+    <string name="settings_language_note">Зміна мови інтерфейсу не змінює налаштування аудіо чи субтитрів.</string>
+    <string name="settings_device_name">Назва пристрою</string>
+    <string name="settings_save">Зберегти</string>
+    <string name="settings_saved">Збережено</string>
+    <string name="settings_audio_pref">Бажана мова аудіо</string>
+    <string name="settings_sub_pref">Бажана мова субтитрів</string>
+    <string name="settings_prefer_sdh">Надавати перевагу субтитрам SDH</string>
+    <string name="lang_default">За замовчуванням файлу</string>
+    <string name="lang_off">Вимкнено</string>
+
+    <!-- App Updates (GitHub Releases) -->
+    <string name="update_section_title">Оновлення застосунку</string>
+    <string name="update_current_version">Поточна версія: v%1$s (%2$d)</string>
+    <string name="update_check_btn">Перевірити оновлення</string>
+    <string name="update_checking">Перевірка релізів GitHub…</string>
+    <string name="update_up_to_date">Встановлено останню версію.</string>
+    <string name="update_available_banner">Доступне оновлення: v%1$s</string>
+    <string name="update_available_title">Доступна нова версія: v%1$s</string>
+    <string name="update_download_install_btn">Завантажити та встановити</string>
+    <string name="update_downloading">Завантаження APK… %1$d%%</string>
+    <string name="update_install_permission">Дозвольте встановлення з невідомих джерел для оновлення.</string>
+    <string name="update_no_apk_asset">Реліз знайдено, але APK-файл ще не додано.</string>
+    <string name="update_error">Помилка перевірки оновлень: %1$s</string>
+    <string name="update_open_settings">Доступне оновлення (Налаштування)</string>
+</resources>
