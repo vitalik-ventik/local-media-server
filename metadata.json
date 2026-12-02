@@ -1,0 +1,5 @@
+{
+  "name": "Local Media Server",
+  "description": "Private LAN media server with FFprobe analysis, HTTP Direct Play, live HLS FFmpeg transcoding, pre-optimization, web administration, and a localized TV playback client.",
+  "requestFramePermissions": []
+}
