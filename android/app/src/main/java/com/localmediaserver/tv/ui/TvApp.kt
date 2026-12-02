@@ -350,7 +350,9 @@ fun TvApp(
                                     }
                                     isDownloadingApk = false
                                     res.onSuccess { apkFile ->
-                                        AppUpdater.installApk(context, apkFile)
+                                        AppUpdater.installApk(context, apkFile).onFailure { err ->
+                                            updateStatusError = err.message ?: "Failed to launch installer"
+                                        }
                                     }.onFailure { err ->
                                         updateStatusError = err.message ?: "Download failed"
                                     }
@@ -886,7 +888,8 @@ private fun SettingsTabContent(
                     text = stringResource(
                         R.string.update_current_version,
                         BuildConfig.VERSION_NAME,
-                        BuildConfig.VERSION_CODE
+                        BuildConfig.VERSION_CODE,
+                        BuildConfig.GITHUB_REPO
                     ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -948,7 +951,11 @@ private fun SettingsTabContent(
                     }
                     is UpdateCheckResult.UpToDate -> {
                         Text(
-                            text = stringResource(R.string.update_up_to_date),
+                            text = stringResource(
+                                R.string.update_up_to_date,
+                                res.currentVersion,
+                                res.latestRemoteVersion
+                            ),
                             color = Color(0xFF4ADE80),
                             style = MaterialTheme.typography.bodyMedium
                         )

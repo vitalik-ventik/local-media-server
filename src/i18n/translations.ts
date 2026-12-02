@@ -373,6 +373,7 @@ export interface HeaderStrings {
   brand: string;
   serverAdmin: string;
   tvClient: string;
+  androidPreview: string;
   launchTvMode: string;
   openAdmin: string;
   languageLabel: string;
@@ -383,6 +384,7 @@ export const HEADER_TRANSLATIONS: Record<AppLocale, HeaderStrings> = {
     brand: 'Local Media Server',
     serverAdmin: 'Server Admin',
     tvClient: 'TV Client',
+    androidPreview: 'Android Player Preview',
     launchTvMode: 'Launch TV Mode',
     openAdmin: 'Open Admin',
     languageLabel: 'Language',
@@ -391,6 +393,7 @@ export const HEADER_TRANSLATIONS: Record<AppLocale, HeaderStrings> = {
     brand: 'Локальный медиасервер',
     serverAdmin: 'Управление сервером',
     tvClient: 'ТВ-клиент',
+    androidPreview: 'Макет Android-плеера',
     launchTvMode: 'Открыть ТВ-режим',
     openAdmin: 'Открыть админку',
     languageLabel: 'Язык',
@@ -399,6 +402,7 @@ export const HEADER_TRANSLATIONS: Record<AppLocale, HeaderStrings> = {
     brand: 'Локальний медіасервер',
     serverAdmin: 'Керування сервером',
     tvClient: 'ТБ-клієнт',
+    androidPreview: 'Макет Android-плеєра',
     launchTvMode: 'Відкрити ТБ-режим',
     openAdmin: 'Відкрити адмінку',
     languageLabel: 'Мова',

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, MonitorPlay, Server } from 'lucide-react';
+import { Globe, MonitorPlay, Server, Smartphone } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { TvPlayerApp } from './components/TvPlayerApp.tsx';
+import { AndroidPlayerPreview } from './components/AndroidPlayerPreview.tsx';
 import { apiFetch } from './types/api.ts';
 import {
   detectInitialLocale,
@@ -11,7 +12,7 @@ import {
 } from './i18n/translations.ts';
 
 export function App() {
-  const [workspace, setWorkspace] = useState<'ADMIN' | 'TV'>('ADMIN');
+  const [workspace, setWorkspace] = useState<'ADMIN' | 'TV' | 'ANDROID_PREVIEW'>('ADMIN');
   const [locale, setLocale] = useState<AppLocale>(() => detectInitialLocale());
 
   const handleLocaleChange = (next: AppLocale) => {
@@ -67,6 +68,17 @@ export function App() {
             <MonitorPlay className="h-4 w-4" />
             <span>{header.tvClient}</span>
           </button>
+          <button
+            onClick={() => setWorkspace('ANDROID_PREVIEW')}
+            className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
+              workspace === 'ANDROID_PREVIEW'
+                ? 'text-white underline underline-offset-8 decoration-blue-500 decoration-2'
+                : 'text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            <Smartphone className="h-4 w-4" />
+            <span>{header.androidPreview}</span>
+          </button>
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
@@ -112,12 +124,14 @@ export function App() {
           onChangeLocale={handleLocaleChange}
           onOpenTvClient={() => setWorkspace('TV')}
         />
-      ) : (
+      ) : workspace === 'TV' ? (
         <TvPlayerApp
           locale={locale}
           onChangeLocale={handleLocaleChange}
           onOpenAdmin={() => setWorkspace('ADMIN')}
         />
+      ) : (
+        <AndroidPlayerPreview locale={locale} />
       )}
     </div>
   );

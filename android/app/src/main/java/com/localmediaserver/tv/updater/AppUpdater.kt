@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
+import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
@@ -26,9 +26,9 @@ data class ReleaseInfo(
 )
 
 sealed class UpdateCheckResult {
-    data class UpdateAvailable(val release: ReleaseInfo) : UpdateCheckResult()
-    data class UpToDate(val currentVersion: String) : UpdateCheckResult()
-    data class Error(val message: String) : UpdateCheckResult()
+    data class UpdateAvailable(val release: ReleaseInfo, val repo: String) : UpdateCheckResult()
+    data class UpToDate(val currentVersion: String, val latestRemoteVersion: String, val repo: String) : UpdateCheckResult()
+    data class Error(val message: String, val repo: String) : UpdateCheckResult()
 }
 
 object AppUpdater {
@@ -59,7 +59,7 @@ object AppUpdater {
     suspend fun checkForUpdates(
         githubRepo: String = BuildConfig.GITHUB_REPO
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val url = "https://api.github.com/repos/$githubRepo/releases/latest"
+        val url = "https://api.github.com/repos/$githubRepo/releases?per_page=10"
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/vnd.github+json")
@@ -69,40 +69,49 @@ object AppUpdater {
         try {
             client.newCall(request).execute().use { response ->
                 if (response.code == 404) {
-                    return@withContext UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME)
+                    return@withContext UpdateCheckResult.Error(
+                        "HTTP 404: Repository or releases not visible ($githubRepo)",
+                        githubRepo
+                    )
                 }
                 if (!response.isSuccessful) {
-                    return@withContext UpdateCheckResult.Error("HTTP ${response.code}")
+                    return@withContext UpdateCheckResult.Error("HTTP ${response.code}", githubRepo)
                 }
-                val bodyStr = response.body?.string() ?: return@withContext UpdateCheckResult.Error("Empty response")
-                val json = JSONObject(bodyStr)
-                val tagName = json.optString("tag_name", "")
-                val cleanVersion = tagName.removePrefix("v")
-                if (cleanVersion.isBlank()) {
-                    return@withContext UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME)
-                }
-
-                if (!isNewerVersion(cleanVersion, BuildConfig.VERSION_NAME)) {
-                    return@withContext UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME)
+                val bodyStr = response.body?.string()
+                    ?: return@withContext UpdateCheckResult.Error("Empty response", githubRepo)
+                val releases = JSONArray(bodyStr)
+                if (releases.length() == 0) {
+                    return@withContext UpdateCheckResult.Error(
+                        "No GitHub Releases published yet for $githubRepo",
+                        githubRepo
+                    )
                 }
 
-                val assets = json.optJSONArray("assets")
-                var apkUrl: String? = null
-                var apkSize = 0L
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
-                        val name = asset.optString("name", "")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = asset.optString("browser_download_url", "")
-                            apkSize = asset.optLong("size", 0L)
-                            break
+                var bestRelease: ReleaseInfo? = null
+                for (rIdx in 0 until releases.length()) {
+                    val json = releases.getJSONObject(rIdx)
+                    if (json.optBoolean("draft", false)) continue
+
+                    val tagName = json.optString("tag_name", "")
+                    val cleanVersion = tagName.removePrefix("v").trim()
+                    if (cleanVersion.isBlank()) continue
+
+                    val assets = json.optJSONArray("assets")
+                    var apkUrl: String? = null
+                    var apkSize = 0L
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.getJSONObject(i)
+                            val name = asset.optString("name", "")
+                            if (name.endsWith(".apk", ignoreCase = true)) {
+                                apkUrl = asset.optString("browser_download_url", "")
+                                apkSize = asset.optLong("size", 0L)
+                                break
+                            }
                         }
                     }
-                }
 
-                UpdateCheckResult.UpdateAvailable(
-                    ReleaseInfo(
+                    val candidate = ReleaseInfo(
                         versionName = cleanVersion,
                         tagName = tagName,
                         releaseNotes = json.optString("body", ""),
@@ -110,10 +119,30 @@ object AppUpdater {
                         apkSizeBytes = apkSize,
                         htmlUrl = json.optString("html_url", "")
                     )
-                )
+
+                    if (bestRelease == null || isNewerVersion(candidate.versionName, bestRelease.versionName)) {
+                        bestRelease = candidate
+                    }
+                }
+
+                val latest = bestRelease
+                    ?: return@withContext UpdateCheckResult.Error(
+                        "No published releases found in $githubRepo",
+                        githubRepo
+                    )
+
+                if (!isNewerVersion(latest.versionName, BuildConfig.VERSION_NAME)) {
+                    return@withContext UpdateCheckResult.UpToDate(
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        latestRemoteVersion = latest.versionName,
+                        repo = githubRepo
+                    )
+                }
+
+                UpdateCheckResult.UpdateAvailable(latest, githubRepo)
             }
         } catch (e: Exception) {
-            UpdateCheckResult.Error(e.message ?: "Network error")
+            UpdateCheckResult.Error(e.message ?: "Network error", githubRepo)
         }
     }
 
@@ -185,17 +214,19 @@ object AppUpdater {
         }
     }
 
-    fun installApk(context: Context, apkFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun installApk(context: Context, apkFile: File): Result<Unit> {
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
         }
-        context.startActivity(intent)
     }
 }

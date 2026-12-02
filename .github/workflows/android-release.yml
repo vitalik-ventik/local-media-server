@@ -43,14 +43,12 @@ jobs:
           if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
-          if [ -n "$TAG" ]; then
-            CLEAN_VER="${TAG#v}"
-            echo "version_name=$CLEAN_VER" >> "$GITHUB_OUTPUT"
-            echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "version_name=1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          if [ -z "$TAG" ]; then
+            TAG="v1.0.${{ github.run_number }}"
           fi
+          CLEAN_VER="${TAG#v}"
+          echo "version_name=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version_code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
       - name: Decode release keystore if configured

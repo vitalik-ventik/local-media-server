@@ -62,10 +62,10 @@
 
     <!-- App Updates (GitHub Releases) -->
     <string name="update_section_title">Оновлення застосунку</string>
-    <string name="update_current_version">Поточна версія: v%1$s (%2$d)</string>
+    <string name="update_current_version">Поточна версія: v%1$s (%2$d) · %3$s</string>
     <string name="update_check_btn">Перевірити оновлення</string>
     <string name="update_checking">Перевірка релізів GitHub…</string>
-    <string name="update_up_to_date">Встановлено останню версію.</string>
+    <string name="update_up_to_date">Встановлено актуальну версію (локально v%1$s, на GitHub v%2$s).</string>
     <string name="update_available_banner">Доступне оновлення: v%1$s</string>
     <string name="update_available_title">Доступна нова версія: v%1$s</string>
     <string name="update_download_install_btn">Завантажити та встановити</string>

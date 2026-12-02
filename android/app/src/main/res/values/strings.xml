@@ -62,10 +62,10 @@
 
     <!-- App Updates (GitHub Releases) -->
     <string name="update_section_title">Application Updates</string>
-    <string name="update_current_version">Current Version: v%1$s (%2$d)</string>
+    <string name="update_current_version">Current Version: v%1$s (%2$d) · %3$s</string>
     <string name="update_check_btn">Check for Updates</string>
     <string name="update_checking">Checking GitHub Releases…</string>
-    <string name="update_up_to_date">You are running the latest version.</string>
+    <string name="update_up_to_date">Up to date (installed v%1$s, latest on GitHub v%2$s).</string>
     <string name="update_available_banner">Update available: v%1$s</string>
     <string name="update_available_title">New Version Available: v%1$s</string>
     <string name="update_download_install_btn">Download &amp; Install Update</string>
