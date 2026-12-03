@@ -49,3 +49,26 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
 }
+
+.episodes-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #38bdf8 #0f172a;
+}
+
+.episodes-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.episodes-scrollbar::-webkit-scrollbar-track {
+  background: #0f172a;
+  border-radius: 4px;
+}
+
+.episodes-scrollbar::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+.episodes-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #38bdf8;
+}

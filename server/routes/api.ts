@@ -703,6 +703,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     if (!asset || !fs.existsSync(asset.local_path)) {
       throw new AppError('NOT_FOUND', 'Artwork asset not found.', 404);
     }
+    res.setHeader('Cache-Control', 'public, max-age=604800');
     res.sendFile(path.resolve(asset.local_path));
   });
 

@@ -427,131 +427,157 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
         </div>
       </div>
 
-      <div className="mx-auto max-w-7xl px-6 py-8">
+      <div
+        className={`mx-auto max-w-7xl px-6 ${
+          detailItem && detailItem.type === 'SERIES' && seasons.length > 0
+            ? 'flex h-[calc(100vh-125px)] flex-col gap-4 overflow-hidden py-4'
+            : 'py-8'
+        }`}
+      >
         {/* ==================== DETAIL VIEW ==================== */}
         {detailItem ? (
-          <div className="space-y-8">
-            <button
-              onClick={() => setDetailItem(null)}
-              className="tv-focusable inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>{strings.details.back}</span>
-            </button>
+          <div
+            className={
+              detailItem.type === 'SERIES' && seasons.length > 0
+                ? 'flex min-h-0 flex-1 flex-col gap-4'
+                : 'space-y-6'
+            }
+          >
+            {/* Pinned Top Section: Back + Hero Info */}
+            <div className="shrink-0 space-y-3">
+              <div className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#111827] p-5 md:p-6">
+                <div className="flex flex-col gap-5 md:flex-row">
+                  <MediaPoster
+                    src={detailItem.posterUrl}
+                    title={detailItem.title}
+                    year={detailItem.year}
+                    type={detailItem.type}
+                    className={
+                      detailItem.type === 'SERIES' && seasons.length > 0
+                        ? 'h-48 w-32 shrink-0 rounded-xl'
+                        : 'h-64 w-44 shrink-0 rounded-xl'
+                    }
+                  />
 
-            <div className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#111827] p-6 md:p-8">
-              <div className="flex flex-col gap-6 md:flex-row">
-                <MediaPoster
-                  src={detailItem.posterUrl}
-                  title={detailItem.title}
-                  year={detailItem.year}
-                  type={detailItem.type}
-                  className="h-72 w-48 shrink-0 rounded-xl"
-                />
-
-                <div className="flex-1 space-y-4">
-                  <div>
-                    <h1 className="font-display text-3xl font-bold text-white">{detailItem.title}</h1>
-                    <p className="mt-1 text-sm text-slate-400">
-                      {[detailItem.year, ...detailItem.genres].filter(Boolean).join(' · ')}
-                    </p>
-                  </div>
-                  <p className="max-w-3xl text-sm leading-relaxed text-slate-300">
-                    {detailItem.overview || detailItem.original_title || ''}
-                  </p>
-
-                  {/* Movie Play & Version Selector */}
-                  {detailItem.type === 'MOVIE' ? (
-                    <div className="space-y-4 pt-2">
-                      {detailFiles.length > 1 ? (
-                        <div>
-                          <p className="mb-1.5 text-xs text-slate-400">{strings.details.versionSelect}</p>
-                          <div className="flex flex-wrap gap-2">
-                            {detailFiles.map((f) => (
-                              <button
-                                key={f.id}
-                                onClick={() => setSelectedMovieFileId(f.id)}
-                                className={`tv-focusable rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                                  selectedMovieFileId === f.id
-                                    ? 'border-blue-500 bg-blue-600/20 text-white'
-                                    : 'border-slate-700 bg-slate-900 text-slate-300'
-                                }`}
-                              >
-                                {f.file_kind === 'OPTIMIZED'
-                                  ? strings.details.optimizedFile
-                                  : strings.details.originalFile}{' '}
-                                · {f.container?.split(',')[0]}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {(() => {
-                        const file = detailFiles.find((f) => f.id === selectedMovieFileId) || detailFiles[0];
-                        if (!file || file.availability !== 'AVAILABLE') {
-                          return (
-                            <p className="text-sm text-amber-400">{strings.details.missingFile}</p>
-                          );
-                        }
-                        return (
-                          <button
-                            onClick={() =>
-                              setActivePlayback({
-                                file,
-                                mediaItemId: detailItem.id,
-                                episodeId: null,
-                                title: detailItem.title,
-                                startPositionMs: 0,
-                              })
-                            }
-                            className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-500"
-                          >
-                            <Play className="h-4 w-4" />
-                            <span>{strings.details.play}</span>
-                          </button>
-                        );
-                      })()}
-                    </div>
-                  ) : null}
-
-                  {/* Series Next Episode CTA */}
-                  {detailItem.type === 'SERIES' && nextEpisode && nextEpisode.files?.[0] ? (
-                    <div className="pt-2">
+                  <div className="min-w-0 flex-1 space-y-3">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0">
+                        <h1 className="font-display text-2xl font-bold text-white md:text-3xl">
+                          {detailItem.title}
+                        </h1>
+                        <p className="mt-1 text-sm text-slate-400">
+                          {[detailItem.year, ...detailItem.genres].filter(Boolean).join(' · ')}
+                        </p>
+                      </div>
                       <button
-                        onClick={() =>
-                          setActivePlayback({
-                            file: nextEpisode.files[0],
-                            mediaItemId: detailItem.id,
-                            episodeId: nextEpisode.id,
-                            title: `${detailItem.title} · S${String(nextEpisode.season_number || 1).padStart(2, '0')}E${String(nextEpisode.episode_number).padStart(2, '0')}`,
-                            seriesTitle: detailItem.title,
-                            subtitleLabel: nextEpisode.title,
-                            startPositionMs: nextEpisode.progress?.position_ms || 0,
-                          })
-                        }
-                        className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-3 text-sm font-semibold text-white hover:bg-blue-500"
+                        onClick={() => setDetailItem(null)}
+                        className="tv-focusable inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
                       >
-                        <Play className="h-4 w-4" />
-                        <span>
-                          {strings.details.nextEpisode} · E{String(nextEpisode.episode_number).padStart(2, '0')}
-                        </span>
+                        <ArrowLeft className="h-4 w-4" />
+                        <span>{strings.details.back}</span>
                       </button>
                     </div>
-                  ) : null}
+                    <p
+                      className={`max-w-3xl text-sm leading-relaxed text-slate-300 ${
+                        detailItem.type === 'SERIES' && seasons.length > 0 ? 'line-clamp-3' : ''
+                      }`}
+                    >
+                      {detailItem.overview || detailItem.original_title || ''}
+                    </p>
+
+                    {/* Movie Play & Version Selector */}
+                    {detailItem.type === 'MOVIE' ? (
+                      <div className="space-y-4 pt-1">
+                        {detailFiles.length > 1 ? (
+                          <div>
+                            <p className="mb-1.5 text-xs text-slate-400">{strings.details.versionSelect}</p>
+                            <div className="flex flex-wrap gap-2">
+                              {detailFiles.map((f) => (
+                                <button
+                                  key={f.id}
+                                  onClick={() => setSelectedMovieFileId(f.id)}
+                                  className={`tv-focusable rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                                    selectedMovieFileId === f.id
+                                      ? 'border-blue-500 bg-blue-600/20 text-white'
+                                      : 'border-slate-700 bg-slate-900 text-slate-300'
+                                  }`}
+                                >
+                                  {f.file_kind === 'OPTIMIZED'
+                                    ? strings.details.optimizedFile
+                                    : strings.details.originalFile}{' '}
+                                  · {f.container?.split(',')[0]}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {(() => {
+                          const file = detailFiles.find((f) => f.id === selectedMovieFileId) || detailFiles[0];
+                          if (!file || file.availability !== 'AVAILABLE') {
+                            return (
+                              <p className="text-sm text-amber-400">{strings.details.missingFile}</p>
+                            );
+                          }
+                          return (
+                            <button
+                              onClick={() =>
+                                setActivePlayback({
+                                  file,
+                                  mediaItemId: detailItem.id,
+                                  episodeId: null,
+                                  title: detailItem.title,
+                                  startPositionMs: 0,
+                                })
+                              }
+                              className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-blue-500"
+                            >
+                              <Play className="h-4 w-4" />
+                              <span>{strings.details.play}</span>
+                            </button>
+                          );
+                        })()}
+                      </div>
+                    ) : null}
+
+                    {/* Series Next Episode CTA */}
+                    {detailItem.type === 'SERIES' && nextEpisode && nextEpisode.files?.[0] ? (
+                      <div className="pt-1">
+                        <button
+                          onClick={() =>
+                            setActivePlayback({
+                              file: nextEpisode.files[0],
+                              mediaItemId: detailItem.id,
+                              episodeId: nextEpisode.id,
+                              title: `${detailItem.title} · S${String(nextEpisode.season_number || 1).padStart(2, '0')}E${String(nextEpisode.episode_number).padStart(2, '0')}`,
+                              seriesTitle: detailItem.title,
+                              subtitleLabel: nextEpisode.title,
+                              startPositionMs: nextEpisode.progress?.position_ms || 0,
+                            })
+                          }
+                          className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500"
+                        >
+                          <Play className="h-4 w-4" />
+                          <span>
+                            {strings.details.nextEpisode} · E{String(nextEpisode.episode_number).padStart(2, '0')}
+                          </span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* Seasons & Episodes */}
+            {/* Middle Scrollable Section: Seasons & Episodes List */}
             {detailItem.type === 'SERIES' && seasons.length > 0 ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap gap-2">
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
+                <div className="flex shrink-0 flex-wrap gap-2">
                   {seasons.map((s) => (
                     <button
                       key={s.id}
                       onClick={() => selectSeason(s.id)}
-                      className={`tv-focusable rounded-lg border px-4 py-2 text-sm font-medium ${
+                      className={`tv-focusable rounded-lg border px-4 py-1.5 text-sm font-medium ${
                         activeSeasonId === s.id
                           ? 'border-blue-500 bg-blue-600 text-white'
                           : 'border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
@@ -562,7 +588,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                   ))}
                 </div>
 
-                <div className="space-y-3">
+                <div className="episodes-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-2">
                   {episodes.map((ep) => {
                     const playableFile = ep.files.find((f) => f.availability === 'AVAILABLE') || ep.files[0];
                     const pct =
@@ -572,7 +598,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                     return (
                       <div
                         key={ep.id}
-                        className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#111827] p-4"
+                        className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#111827] px-4 py-3"
                       >
                         <div className="min-w-0 flex-1">
                           <p className="font-display text-sm font-semibold text-white">
@@ -641,19 +667,19 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
               </div>
             ) : null}
 
-            {/* Compact Cast Strip at bottom (localized name + photo only) */}
+            {/* Pinned Bottom Section: Compact Cast Strip (localized name + photo only) */}
             {detailCast.length > 0 ? (
-              <div className="space-y-3">
-                <h2 className="font-display text-lg font-semibold text-white">
+              <div className="shrink-0 space-y-2">
+                <h2 className="font-display text-base font-semibold text-white">
                   {strings.details.cast}
                 </h2>
-                <div className="flex gap-3 overflow-x-auto pb-2">
+                <div className="flex gap-3 overflow-x-auto pb-1">
                   {detailCast.map((actor) => (
                     <div
                       key={actor.id}
-                      className="w-24 shrink-0 overflow-hidden rounded-xl border border-slate-800 bg-[#111827]"
+                      className="w-20 shrink-0 overflow-hidden rounded-xl border border-slate-800 bg-[#111827]"
                     >
-                      <div className="flex h-32 w-24 items-center justify-center bg-slate-900">
+                      <div className="flex h-24 w-20 items-center justify-center bg-slate-900">
                         {actor.profileUrl ? (
                           <img
                             src={actor.profileUrl}
@@ -662,10 +688,10 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                             className="h-full w-full object-cover"
                           />
                         ) : (
-                          <User className="h-8 w-8 text-slate-600" />
+                          <User className="h-7 w-7 text-slate-600" />
                         )}
                       </div>
-                      <p className="line-clamp-2 px-2 py-2 text-center text-xs font-medium text-slate-200">
+                      <p className="line-clamp-2 px-1.5 py-1.5 text-center text-[11px] font-medium leading-tight text-slate-200">
                         {actor.name}
                       </p>
                     </div>
