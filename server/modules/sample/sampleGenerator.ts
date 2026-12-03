@@ -296,31 +296,50 @@ export async function createSampleLibraryAndScan(
     genres: string[],
     posterId: string | null,
     backdropId: string | null,
+    translations?: Partial<Record<'ru' | 'uk', { title: string; overview: string }>>,
   ) => {
+    let itemId: string;
     const existing = db.prepare('SELECT id FROM media_items WHERE title = ? AND type = ?').get(title, type) as { id: string } | undefined;
-    if (existing) return;
-    db.prepare(
-      `INSERT INTO media_items (
-        id, library_id, type, title, original_title, overview, release_date, year,
-        poster_asset_id, backdrop_asset_id, original_language, is_animation, genres_json,
-        match_status, manual_lock, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en', ?, ?, 'MATCHED', 0, ?, ?)`,
-    ).run(
-      uuidv4(),
-      libId,
-      type,
-      title,
-      title,
-      overview,
-      `${year}-01-15`,
-      year,
-      posterId,
-      backdropId,
-      isAnimation,
-      JSON.stringify(genres),
-      now,
-      now,
+    if (existing) {
+      itemId = existing.id;
+    } else {
+      itemId = uuidv4();
+      db.prepare(
+        `INSERT INTO media_items (
+          id, library_id, type, title, original_title, overview, release_date, year,
+          poster_asset_id, backdrop_asset_id, original_language, is_animation, genres_json,
+          match_status, manual_lock, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en', ?, ?, 'MATCHED', 0, ?, ?)`,
+      ).run(
+        itemId,
+        libId,
+        type,
+        title,
+        title,
+        overview,
+        `${year}-01-15`,
+        year,
+        posterId,
+        backdropId,
+        isAnimation,
+        JSON.stringify(genres),
+        now,
+        now,
+      );
+    }
+
+    const upsertLoc = db.prepare(
+      `INSERT INTO media_item_localizations (media_item_id, lang, title, overview, cast_json, updated_at)
+       VALUES (?, ?, ?, ?, '[]', ?)
+       ON CONFLICT(media_item_id, lang) DO NOTHING`,
     );
+    upsertLoc.run(itemId, 'en', title, overview, now);
+    if (translations?.ru) {
+      upsertLoc.run(itemId, 'ru', translations.ru.title, translations.ru.overview, now);
+    }
+    if (translations?.uk) {
+      upsertLoc.run(itemId, 'uk', translations.uk.title, translations.uk.overview, now);
+    }
   };
 
   seedItem(
@@ -333,6 +352,18 @@ export async function createSampleLibraryAndScan(
     ['Science Fiction', 'Drama'],
     orbitalPoster,
     orbitalBackdrop,
+    {
+      ru: {
+        title: 'Орбитальный горизонт',
+        overview:
+          'Инженер орбитальной телеметрии на станции дальней связи у Сатурна перехватывает повторяющийся сигнал пропавшей экспедиции.',
+      },
+      uk: {
+        title: 'Орбітальний горизонт',
+        overview:
+          'Інженер орбітальної телеметрії на ретрансляторі біля Сатурна перехоплює повторюваний сигнал зниклої експедиції.',
+      },
+    },
   );
   seedItem(
     'The Clockwork Fox',
@@ -344,6 +375,18 @@ export async function createSampleLibraryAndScan(
     ['Animation', 'Adventure', 'Family'],
     foxPoster,
     orbitalBackdrop,
+    {
+      ru: {
+        title: 'Заводной лис',
+        overview:
+          'Находчивый лис-авиатор отправляется через освещённые фонарями северные сосновые леса на поиски пропавшего хронометра обсерватории.',
+      },
+      uk: {
+        title: 'Механічний лис',
+        overview:
+          'Винахідливий лис-авіатор вирушає крізь освітлені ліхтарями північні соснові ліси, щоб повернути зниклий хронометр обсерваторії.',
+      },
+    },
   );
   seedItem(
     'Northern Station',
@@ -355,6 +398,18 @@ export async function createSampleLibraryAndScan(
     ['Mystery', 'Drama', 'Sci-Fi'],
     stationPoster,
     orbitalBackdrop,
+    {
+      ru: {
+        title: 'Северная станция',
+        overview:
+          'Исследователи на изолированной полярной станции обнаруживают под полярным сиянием атмосферную аномалию, нарушающую радиосвязь и навигацию.',
+      },
+      uk: {
+        title: 'Північна станція',
+        overview:
+          'Дослідники на ізольованій полярній станції виявляють під полярним сяйвом атмосферну аномалію, яка порушує радіозвʼязок і навігацію.',
+      },
+    },
   );
 
   const scanJobId = jobs.startLibraryScan();

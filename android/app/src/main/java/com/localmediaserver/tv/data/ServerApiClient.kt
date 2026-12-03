@@ -1,6 +1,7 @@
 package com.localmediaserver.tv.data
 
 import android.content.Context
+import android.net.Uri
 import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -25,6 +26,19 @@ data class MediaItemModel(
     val year: Int?,
     val posterUrl: String?,
     val isAnimation: Boolean
+)
+
+data class CastMemberModel(
+    val id: String,
+    val name: String,
+    val profileUrl: String?
+)
+
+data class MediaDetailsResponse(
+    val item: MediaItemModel,
+    val files: List<MediaFileModel>,
+    val seasons: List<SeasonModel>,
+    val cast: List<CastMemberModel>
 )
 
 data class MediaStreamModel(
@@ -92,7 +106,9 @@ data class ContinueWatchingItemModel(
     val durationMs: Long,
     val seasonNumber: Int?,
     val episodeNumber: Int?,
-    val episodeTitle: String?
+    val episodeTitle: String?,
+    val isUpNext: Boolean = false,
+    val file: MediaFileModel? = null
 )
 
 data class DiscoveredServer(
@@ -179,8 +195,15 @@ class ServerApiClient(private var baseUrl: String) {
         return res.getJSONObject("client").getString("id")
     }
 
-    suspend fun fetchCatalog(endpoint: String): List<MediaItemModel> {
-        val json = getJson(endpoint)
+    private fun appendLang(path: String, lang: String?): String {
+        val clean = lang?.trim()
+        if (clean.isNullOrEmpty()) return path
+        val sep = if (path.contains('?')) '&' else '?'
+        return "$path${sep}lang=${Uri.encode(clean)}"
+    }
+
+    suspend fun fetchCatalog(endpoint: String, lang: String? = null): List<MediaItemModel> {
+        val json = getJson(appendLang(endpoint, lang))
         val arr = json.optJSONArray("items") ?: JSONArray()
         return (0 until arr.length()).map { i -> parseItem(arr.getJSONObject(i)) }
     }
@@ -233,8 +256,8 @@ class ServerApiClient(private var baseUrl: String) {
         )
     }
 
-    suspend fun getMediaItemDetails(mediaItemId: String): Triple<MediaItemModel, List<MediaFileModel>, List<SeasonModel>> {
-        val json = getJson("/api/v1/media-items/$mediaItemId")
+    suspend fun getMediaItemDetails(mediaItemId: String, lang: String? = null): MediaDetailsResponse {
+        val json = getJson(appendLang("/api/v1/media-items/$mediaItemId", lang))
         val item = parseItem(json.getJSONObject("item"))
         val fArr = json.optJSONArray("files") ?: JSONArray()
         val files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) }
@@ -243,7 +266,18 @@ class ServerApiClient(private var baseUrl: String) {
             val s = sArr.getJSONObject(i)
             SeasonModel(s.getString("id"), s.getInt("season_number"), s.getString("name"))
         }
-        return Triple(item, files, seasons)
+        val cArr = json.optJSONArray("cast") ?: JSONArray()
+        val cast = (0 until cArr.length()).mapNotNull { i ->
+            val c = cArr.optJSONObject(i) ?: return@mapNotNull null
+            val name = c.optString("name", "").trim()
+            if (name.isEmpty()) return@mapNotNull null
+            CastMemberModel(
+                id = c.optString("id", i.toString()),
+                name = name,
+                profileUrl = absoluteUrl(if (c.isNull("profileUrl")) null else c.optString("profileUrl"))
+            )
+        }
+        return MediaDetailsResponse(item = item, files = files, seasons = seasons, cast = cast)
     }
 
     suspend fun getSeasonEpisodes(seasonId: String, clientId: String?): List<EpisodeModel> {
@@ -266,11 +300,12 @@ class ServerApiClient(private var baseUrl: String) {
         }
     }
 
-    suspend fun getContinueWatching(clientId: String): List<ContinueWatchingItemModel> {
-        val json = getJson("/api/v1/clients/$clientId/continue-watching")
+    suspend fun getContinueWatching(clientId: String, lang: String? = null): List<ContinueWatchingItemModel> {
+        val json = getJson(appendLang("/api/v1/clients/$clientId/continue-watching", lang))
         val arr = json.optJSONArray("items") ?: JSONArray()
         return (0 until arr.length()).map { i ->
             val r = arr.getJSONObject(i)
+            val fileObj = r.optJSONObject("file")
             ContinueWatchingItemModel(
                 mediaItemId = r.getString("media_item_id"),
                 episodeId = if (r.isNull("episode_id")) null else r.optString("episode_id"),
@@ -282,7 +317,9 @@ class ServerApiClient(private var baseUrl: String) {
                 durationMs = r.optLong("duration_ms", 0L),
                 seasonNumber = if (r.isNull("season_number")) null else r.optInt("season_number"),
                 episodeNumber = if (r.isNull("episode_number")) null else r.optInt("episode_number"),
-                episodeTitle = if (r.isNull("episode_title")) null else r.optString("episode_title")
+                episodeTitle = if (r.isNull("episode_title")) null else r.optString("episode_title"),
+                isUpNext = r.optBoolean("is_up_next", false),
+                file = fileObj?.let { parseFile(it) }
             )
         }
     }
@@ -298,8 +335,8 @@ class ServerApiClient(private var baseUrl: String) {
             seasonNumber = ep.optInt("season_number", 1),
             title = ep.getString("title"),
             files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) },
-            positionMs = 0L,
-            isCompleted = false
+            positionMs = ep.optLong("position_ms", 0L),
+            isCompleted = ep.optInt("is_completed", 0) == 1
         )
     }
 
@@ -363,6 +400,16 @@ class ServerApiClient(private var baseUrl: String) {
             put("durationMs", durMs)
         }
         sendJson("PUT", "/api/v1/progress", payload)
+    }
+
+    suspend fun markWatched(clientId: String, mediaItemId: String, episodeId: String?, watched: Boolean) {
+        val payload = JSONObject().apply {
+            put("clientId", clientId)
+            put("mediaItemId", mediaItemId)
+            if (episodeId != null) put("episodeId", episodeId)
+            put("watched", watched)
+        }
+        sendJson("POST", "/api/v1/progress/mark-watched", payload)
     }
 
     suspend fun closeSession(sessionId: String) = withContext(Dispatchers.IO) {

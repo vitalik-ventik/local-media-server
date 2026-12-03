@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -93,6 +94,8 @@ fun PlayerScreen(
     mediaFile: MediaFileModel,
     title: String,
     initialPositionMs: Long,
+    hasNextEpisode: Boolean = false,
+    onNextEpisode: (() -> Unit)? = null,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -111,6 +114,7 @@ fun PlayerScreen(
     var durationMs by remember { mutableLongStateOf(((mediaFile.durationSeconds ?: 0.0) * 1000).toLong()) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPosMs by remember { mutableLongStateOf(0L) }
+    var closingOrAdvancing by remember { mutableStateOf(false) }
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -118,6 +122,8 @@ fun PlayerScreen(
     val popupFocusRequester = remember { FocusRequester() }
 
     val latestSession by rememberUpdatedState(session)
+    val latestHasNextEpisode by rememberUpdatedState(hasNextEpisode)
+    val latestOnNextEpisode by rememberUpdatedState(onNextEpisode)
 
     val audioStreams = remember(mediaFile) {
         mediaFile.streams.filter { it.streamType.equals("AUDIO", ignoreCase = true) }
@@ -382,6 +388,37 @@ fun PlayerScreen(
         bumpOverlayTimer()
     }
 
+    fun closeWithSave(forceCompleted: Boolean = false, afterSave: (() -> Unit)? = null) {
+        if (closingOrAdvancing) return
+        closingOrAdvancing = true
+        val curSession = latestSession
+        val activeSessionId = curSession?.sessionId
+        val baseOffset = if (curSession?.protocol == "HLS") curSession.positionMs else 0L
+        val playerPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+        val playerDur = runCatching { exoPlayer.duration }.getOrDefault(0L).coerceAtLeast(0L)
+        val totalDur = durationMs.coerceAtLeast(playerDur).coerceAtLeast(1000L)
+        val lastPos = if (forceCompleted) totalDur else (baseOffset + playerPos).coerceAtLeast(currentPosMs)
+
+        runCatching { exoPlayer.pause() }
+        scope.launch {
+            runCatching {
+                if (forceCompleted) {
+                    api.markWatched(clientId, mediaItemId, episodeId, true)
+                } else {
+                    api.saveProgress(clientId, mediaItemId, episodeId, lastPos, totalDur)
+                }
+            }
+            if (activeSessionId != null) {
+                runCatching { api.closeSession(activeSessionId) }
+            }
+            if (afterSave != null) {
+                afterSave()
+            } else {
+                onClose()
+            }
+        }
+    }
+
     LaunchedEffect(mediaFile.id) {
         isSwitching = true
         hasError = false
@@ -448,6 +485,13 @@ fun PlayerScreen(
                 applySelectedTracks(tracks, latestSession)
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && latestSession != null && !hasError && !closingOrAdvancing) {
+                    val nextCb = if (latestHasNextEpisode) latestOnNextEpisode else null
+                    closeWithSave(forceCompleted = true, afterSave = nextCb)
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 hasError = true
                 errorDetail = error.localizedMessage
@@ -456,6 +500,7 @@ fun PlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            val alreadySaved = closingOrAdvancing
             val curSession = latestSession
             val baseOffset = if (curSession?.protocol == "HLS") curSession.positionMs else 0L
             val lastPos = (baseOffset + exoPlayer.currentPosition.coerceAtLeast(0L)).coerceAtLeast(currentPosMs)
@@ -464,12 +509,14 @@ fun PlayerScreen(
             exoPlayer.removeListener(listener)
             mediaSession.release()
             exoPlayer.release()
-            CoroutineScope(Dispatchers.IO).launch {
-                runCatching {
-                    api.saveProgress(clientId, mediaItemId, episodeId, lastPos, totalDur)
-                }
-                if (activeSessionId != null) {
-                    api.closeSession(activeSessionId)
+            if (!alreadySaved) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching {
+                        api.saveProgress(clientId, mediaItemId, episodeId, lastPos, totalDur)
+                    }
+                    if (activeSessionId != null) {
+                        api.closeSession(activeSessionId)
+                    }
                 }
             }
         }
@@ -532,7 +579,7 @@ fun PlayerScreen(
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_STOP -> {
-                if (isFirstDown) onClose()
+                if (isFirstDown) closeWithSave(forceCompleted = false)
                 return true
             }
             KeyEvent.KEYCODE_SPACE,
@@ -624,6 +671,13 @@ fun PlayerScreen(
                 }
                 return false
             }
+            KeyEvent.KEYCODE_N -> {
+                if (activePanel == null && !hasError && hasNextEpisode && onNextEpisode != null) {
+                    if (isFirstDown) closeWithSave(forceCompleted = true, afterSave = onNextEpisode)
+                    return true
+                }
+                return false
+            }
             KeyEvent.KEYCODE_ESCAPE -> {
                 if (isFirstDown) {
                     when {
@@ -634,7 +688,7 @@ fun PlayerScreen(
                         showOverlay -> {
                             showOverlay = false
                         }
-                        else -> onClose()
+                        else -> closeWithSave(forceCompleted = false)
                     }
                 }
                 return true
@@ -696,7 +750,7 @@ fun PlayerScreen(
                 showOverlay = false
             }
             else -> {
-                onClose()
+                closeWithSave(forceCompleted = false)
             }
         }
     }
@@ -826,6 +880,11 @@ fun PlayerScreen(
         }
 
         if (hasError) {
+            val transcodeRetryFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                delay(40)
+                runCatching { transcodeRetryFocusRequester.requestFocus() }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -857,16 +916,19 @@ fun PlayerScreen(
                         }
                         Spacer(Modifier.height(20.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = {
-                                switchModeOrTrack(
-                                    requestedMode = "TRANSCODE",
-                                    audioIdx = session?.selectedAudioStreamIndex,
-                                    subRef = session?.selectedSubtitleRef
-                                )
-                            }) {
+                            Button(
+                                modifier = Modifier.focusRequester(transcodeRetryFocusRequester),
+                                onClick = {
+                                    switchModeOrTrack(
+                                        requestedMode = "TRANSCODE",
+                                        audioIdx = session?.selectedAudioStreamIndex,
+                                        subRef = session?.selectedSubtitleRef
+                                    )
+                                }
+                            ) {
                                 Text(stringResource(R.string.player_switch_transcode))
                             }
-                            OutlinedButton(onClick = onClose) {
+                            OutlinedButton(onClick = { closeWithSave(forceCompleted = false) }) {
                                 Text(stringResource(R.string.btn_back))
                             }
                         }
@@ -900,7 +962,7 @@ fun PlayerScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
-                            onClick = onClose,
+                            onClick = { closeWithSave(forceCompleted = false) },
                             modifier = Modifier.focusProperties { canFocus = false },
                             border = BorderStroke(1.dp, Color(0xFF475569)),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
@@ -1064,6 +1126,22 @@ fun PlayerScreen(
                             Icon(Icons.Default.ClosedCaption, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.player_subtitles))
+                        }
+
+                        if (hasNextEpisode && onNextEpisode != null) {
+                            Spacer(Modifier.weight(1f))
+                            TvConfigButton(
+                                modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                                onFocused = {
+                                    focusedRow = 2
+                                    bumpOverlayTimer()
+                                },
+                                onClick = { closeWithSave(forceCompleted = true, afterSave = onNextEpisode) }
+                            ) {
+                                Icon(Icons.Default.SkipNext, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.btn_next_episode))
+                            }
                         }
                     }
                 }

@@ -27,12 +27,16 @@
     <string name="btn_back">Back</string>
     <string name="btn_play">Play</string>
     <string name="btn_resume">Resume</string>
+    <string name="btn_continue">Continue</string>
     <string name="btn_next_episode">Next Episode</string>
+    <string name="btn_watched">Watched</string>
+    <string name="btn_mark_watched">Mark Watched</string>
     <string name="label_season_n">Season %1$d</string>
     <string name="label_episode_n">E%1$02d · %2$s</string>
     <string name="label_version">Version</string>
     <string name="label_original">Original</string>
     <string name="label_optimized">Optimized</string>
+    <string name="label_cast">Cast</string>
 
     <!-- Player & Modes -->
     <string name="player_mode">Playback Mode</string>

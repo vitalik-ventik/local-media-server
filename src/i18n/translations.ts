@@ -39,6 +39,9 @@ export interface TvStrings {
     optimizedFile: string;
     missingFile: string;
     watched: string;
+    markWatched: string;
+    continueEpisode: string;
+    cast: string;
   };
   player: {
     play: string;
@@ -126,6 +129,9 @@ export const TV_TRANSLATIONS: Record<AppLocale, TvStrings> = {
       optimizedFile: 'Optimized Copy',
       missingFile: 'File Missing',
       watched: 'Watched',
+      markWatched: 'Mark Watched',
+      continueEpisode: 'Continue',
+      cast: 'Cast',
     },
     player: {
       play: 'Play',
@@ -211,6 +217,9 @@ export const TV_TRANSLATIONS: Record<AppLocale, TvStrings> = {
       optimizedFile: 'Оптимизированная копия',
       missingFile: 'Файл недоступен',
       watched: 'Просмотрено',
+      markWatched: 'Отметить просмотренной',
+      continueEpisode: 'Продолжить',
+      cast: 'Актёры',
     },
     player: {
       play: 'Воспроизвести',
@@ -296,6 +305,9 @@ export const TV_TRANSLATIONS: Record<AppLocale, TvStrings> = {
       optimizedFile: 'Оптимізована копія',
       missingFile: 'Файл недоступний',
       watched: 'Переглянуто',
+      markWatched: 'Позначити переглянутою',
+      continueEpisode: 'Продовжити',
+      cast: 'Актори',
     },
     player: {
       play: 'Відтворити',

@@ -5,6 +5,32 @@ import type { DatabaseSync } from 'node:sqlite';
 import { logger } from '../../logger.ts';
 import type { MediaType } from '../../types.ts';
 
+export type SupportedMetaLang = 'en' | 'ru' | 'uk';
+
+export function normalizeMetaLang(lang?: string | null): SupportedMetaLang {
+  const clean = String(lang || '').trim().toLowerCase().slice(0, 2);
+  if (clean === 'ru' || clean === 'uk') return clean;
+  return 'en';
+}
+
+export function toTmdbLanguage(lang: SupportedMetaLang): string {
+  switch (lang) {
+    case 'ru':
+      return 'ru-RU';
+    case 'uk':
+      return 'uk-UA';
+    default:
+      return 'en-US';
+  }
+}
+
+export interface CastMemberResult {
+  tmdbPersonId: number;
+  name: string;
+  character: string | null;
+  profilePath: string | null;
+}
+
 export interface MetadataSearchResult {
   provider: 'TMDB';
   tmdbId: number;
@@ -19,6 +45,7 @@ export interface MetadataSearchResult {
   isAnimation: boolean;
   posterPath: string | null;
   backdropPath: string | null;
+  cast?: CastMemberResult[];
 }
 
 export class TmdbProvider {
@@ -31,6 +58,10 @@ export class TmdbProvider {
     private readonly postersDir: string,
     private readonly backdropsDir: string,
   ) {}
+
+  private getProfilesDir(): string {
+    return path.join(path.dirname(this.postersDir), 'profiles');
+  }
 
   private async throttle(): Promise<void> {
     const now = Date.now();
@@ -45,7 +76,12 @@ export class TmdbProvider {
     return this.getApiKey().trim().length > 0;
   }
 
-  public async search(query: string, type: MediaType, year?: number | null): Promise<MetadataSearchResult[]> {
+  public async search(
+    query: string,
+    type: MediaType,
+    year?: number | null,
+    lang: SupportedMetaLang = 'en',
+  ): Promise<MetadataSearchResult[]> {
     const apiKey = this.getApiKey().trim();
     if (!apiKey) {
       return [];
@@ -55,6 +91,7 @@ export class TmdbProvider {
     const url = new URL(`https://api.themoviedb.org/3/${endpoint}`);
     url.searchParams.set('api_key', apiKey);
     url.searchParams.set('query', query);
+    url.searchParams.set('language', toTmdbLanguage(lang));
     if (year) {
       url.searchParams.set(type === 'SERIES' ? 'first_air_date_year' : 'year', String(year));
     }
@@ -105,8 +142,17 @@ export class TmdbProvider {
     }
   }
 
-  public async getDetails(tmdbId: number, type: MediaType): Promise<MetadataSearchResult | null> {
-    const cacheFile = path.join(this.metadataCacheDir, `tmdb-${type.toLowerCase()}-${tmdbId}.json`);
+  public async getDetails(
+    tmdbId: number,
+    type: MediaType,
+    lang: SupportedMetaLang = 'en',
+  ): Promise<MetadataSearchResult | null> {
+    if (!Number.isInteger(tmdbId) || tmdbId <= 0) return null;
+
+    const baseCacheDir = path.resolve(this.metadataCacheDir);
+    const cacheFile = path.resolve(baseCacheDir, `tmdb-${type.toLowerCase()}-${tmdbId}-${lang}.json`);
+    if (!cacheFile.startsWith(baseCacheDir + path.sep)) return null;
+
     if (fs.existsSync(cacheFile)) {
       try {
         return JSON.parse(fs.readFileSync(cacheFile, 'utf-8')) as MetadataSearchResult;
@@ -121,6 +167,8 @@ export class TmdbProvider {
     const endpoint = type === 'SERIES' ? `tv/${tmdbId}` : `movie/${tmdbId}`;
     const url = new URL(`https://api.themoviedb.org/3/${endpoint}`);
     url.searchParams.set('api_key', apiKey);
+    url.searchParams.set('language', toTmdbLanguage(lang));
+    url.searchParams.set('append_to_response', type === 'SERIES' ? 'credits,aggregate_credits' : 'credits');
 
     try {
       await this.throttle();
@@ -135,6 +183,27 @@ export class TmdbProvider {
         (Array.isArray(item.genres) && item.genres.some((g: any) => Number(g.id) === 16));
       const releaseDate =
         type === 'SERIES' ? item.first_air_date || null : item.release_date || null;
+
+      const rawCast: any[] =
+        Array.isArray(item.credits?.cast) && item.credits.cast.length > 0
+          ? item.credits.cast
+          : Array.isArray(item.aggregate_credits?.cast)
+            ? item.aggregate_credits.cast
+            : [];
+
+      const cast: CastMemberResult[] = rawCast
+        .filter((c) => c && (c.name || c.original_name))
+        .slice(0, 15)
+        .map((c) => ({
+          tmdbPersonId: Number(c.id),
+          name: String(c.name || c.original_name || ''),
+          character: c.character
+            ? String(c.character)
+            : Array.isArray(c.roles) && c.roles[0]?.character
+              ? String(c.roles[0].character)
+              : null,
+          profilePath: c.profile_path ? String(c.profile_path) : null,
+        }));
 
       const result: MetadataSearchResult = {
         provider: 'TMDB',
@@ -151,9 +220,10 @@ export class TmdbProvider {
         isAnimation,
         posterPath: item.poster_path ? String(item.poster_path) : null,
         backdropPath: item.backdrop_path ? String(item.backdrop_path) : null,
+        cast,
       };
 
-      fs.mkdirSync(this.metadataCacheDir, { recursive: true });
+      fs.mkdirSync(baseCacheDir, { recursive: true });
       fs.writeFileSync(cacheFile, JSON.stringify(result, null, 2), 'utf-8');
       return result;
     } catch {
@@ -163,10 +233,10 @@ export class TmdbProvider {
 
   public async cacheArtwork(
     db: DatabaseSync,
-    assetType: 'POSTER' | 'BACKDROP',
+    assetType: 'POSTER' | 'BACKDROP' | 'PROFILE',
     providerPath: string | null,
   ): Promise<string | null> {
-    if (!providerPath) return null;
+    if (!providerPath || !providerPath.startsWith('/') || providerPath.includes('..')) return null;
 
     const existing = db
       .prepare(
@@ -178,12 +248,20 @@ export class TmdbProvider {
       return existing.id;
     }
 
-    const size = assetType === 'POSTER' ? 'w500' : 'w1280';
+    const size = assetType === 'POSTER' ? 'w500' : assetType === 'PROFILE' ? 'w185' : 'w1280';
     const imageUrl = `https://image.tmdb.org/t/p/${size}${providerPath}`;
-    const targetDir = assetType === 'POSTER' ? this.postersDir : this.backdropsDir;
+    const targetDir = path.resolve(
+      assetType === 'POSTER'
+        ? this.postersDir
+        : assetType === 'PROFILE'
+          ? this.getProfilesDir()
+          : this.backdropsDir,
+    );
     fs.mkdirSync(targetDir, { recursive: true });
-    const safeName = providerPath.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const localPath = path.join(targetDir, safeName);
+    const safeName = path.basename(providerPath).replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (!safeName) return null;
+    const localPath = path.resolve(targetDir, safeName);
+    if (!localPath.startsWith(targetDir + path.sep)) return null;
 
     try {
       await this.throttle();

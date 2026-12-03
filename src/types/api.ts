@@ -93,6 +93,13 @@ export interface MediaItemDto {
   optimizedFileCount: number;
 }
 
+export interface CastMemberDto {
+  id: string;
+  name: string;
+  character?: string | null;
+  profileUrl: string | null;
+}
+
 export interface SeasonDto {
   id: string;
   series_id: string;

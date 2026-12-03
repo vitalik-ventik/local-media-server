@@ -17,9 +17,13 @@ import {
   DEFAULT_BROWSER_CAPABILITY,
   decidePlaybackPlan,
 } from '../server/modules/playback/playbackDecision.ts';
+import express from 'express';
 import { DatabaseManager } from '../server/storage/db.ts';
 import { FfmpegManager } from '../server/modules/transcoding/ffmpegManager.ts';
-import { defaultServerConfig } from '../server/config.ts';
+import { ConfigManager, defaultServerConfig } from '../server/config.ts';
+import { JobManager } from '../server/modules/jobs/jobManager.ts';
+import { TmdbProvider } from '../server/modules/metadata/tmdbProvider.ts';
+import { createApiRouter } from '../server/routes/api.ts';
 import type { MediaStreamRecord, SubtitleSidecarRecord } from '../server/types.ts';
 
 describe('Filename and path parsing (LIB-005, LIB-006, NFR-003)', () => {
@@ -486,5 +490,297 @@ describe('Subtitle WebVTT conversion and HLS timestamp shifting', () => {
     expect(shifted).toContain('Synchronized line');
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe('Continue Watching & Mark Watched series progression', () => {
+  it('advances finished episodes to the next unwatched episode and supports manual mark-watched', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-cw-test-'));
+    const origCwd = process.cwd();
+    const configDir = path.join(tmpDir, 'data');
+    fs.mkdirSync(configDir, { recursive: true });
+
+    const configManager = new ConfigManager(configDir);
+    const paths = configManager.getPaths();
+    const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+    const tmdbProvider = new TmdbProvider(() => '', paths.metadataCacheDir, paths.postersDir, paths.backdropsDir);
+    const ffmpegManager = new FfmpegManager(() => configManager.getConfig(), paths.transcodeSessionsDir);
+    const jobManager = new JobManager(dbManager.db, () => configManager.getConfig(), () => paths, tmdbProvider);
+
+    const db = dbManager.db;
+    const now = new Date().toISOString();
+    const clientId = 'client-tv-1';
+    const seriesId = 'series-1';
+    const seasonId = 'season-1';
+
+    db.prepare(
+      `INSERT INTO client_devices (id, installation_id, friendly_name, client_type, app_version, capability_profile_json, last_seen_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(clientId, 'inst-1', 'Living Room TV', 'ANDROID_TV', '1.0.0', '{}', now, now);
+
+    db.prepare(
+      `INSERT INTO media_items (id, type, title, original_title, overview, is_animation, genres_json, match_status, manual_lock, created_at, updated_at)
+       VALUES (?, 'SERIES', 'Test Show', 'Test Show', 'Overview', 0, '[]', 'LOCAL', 0, ?, ?)`,
+    ).run(seriesId, now, now);
+
+    db.prepare(
+      `INSERT INTO seasons (id, series_id, season_number, name) VALUES (?, ?, 1, 'Season 1')`,
+    ).run(seasonId, seriesId);
+
+    for (let n = 1; n <= 4; n++) {
+      const epId = `ep-${n}`;
+      const fileId = `file-${n}`;
+      db.prepare(
+        `INSERT INTO episodes (id, series_id, season_id, episode_number, title, overview)
+         VALUES (?, ?, ?, ?, ?, '')`,
+      ).run(epId, seriesId, seasonId, n, `Episode ${n}`);
+
+      db.prepare(
+        `INSERT INTO media_files (id, media_item_id, episode_id, file_path, normalized_path, file_name, file_size, modified_at, duration_seconds, container, file_kind, availability, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1024, ?, 1000, 'mp4', 'ORIGINAL', 'AVAILABLE', ?, ?, ?)`,
+      ).run(fileId, seriesId, epId, `/tmp/ep${n}.mp4`, `/tmp/ep${n}.mp4`, `ep${n}.mp4`, now, now, now, now);
+    }
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api/v1',
+      createApiRouter({
+        configManager,
+        dbManager,
+        jobManager,
+        ffmpegManager,
+        tmdbProvider,
+      }),
+    );
+
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as import('node:net').AddressInfo;
+      const base = `http://127.0.0.1:${addr.port}/api/v1`;
+
+      // 1) Partial watch on Episode 3 -> Continue Watching returns Episode 3 with saved position
+      await fetch(`${base}/progress`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId,
+          mediaItemId: seriesId,
+          episodeId: 'ep-3',
+          positionMs: 120_000,
+          durationMs: 1_000_000,
+        }),
+      });
+
+      let cw = (await (await fetch(`${base}/clients/${clientId}/continue-watching`)).json()) as any;
+      expect(cw.items).toHaveLength(1);
+      expect(cw.items[0].episode_id).toBe('ep-3');
+      expect(cw.items[0].episode_number).toBe(3);
+      expect(cw.items[0].is_up_next).toBe(false);
+      expect(cw.items[0].file?.id).toBe('file-3');
+
+      // 2) User skips credits on Episode 3 and marks watched -> Continue Watching advances to Episode 4
+      await fetch(`${base}/progress/mark-watched`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId,
+          mediaItemId: seriesId,
+          episodeId: 'ep-3',
+          watched: true,
+        }),
+      });
+
+      cw = (await (await fetch(`${base}/clients/${clientId}/continue-watching`)).json()) as any;
+      expect(cw.items).toHaveLength(1);
+      expect(cw.items[0].episode_id).toBe('ep-4');
+      expect(cw.items[0].episode_number).toBe(4);
+      expect(cw.items[0].is_up_next).toBe(true);
+      expect(cw.items[0].position_ms).toBe(0);
+      expect(cw.items[0].file?.id).toBe('file-4');
+
+      // 3) Reaching >= 90% on Episode 4 completes the final episode and removes series from Continue Watching
+      await fetch(`${base}/progress`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId,
+          mediaItemId: seriesId,
+          episodeId: 'ep-4',
+          positionMs: 920_000,
+          durationMs: 1_000_000,
+        }),
+      });
+
+      cw = (await (await fetch(`${base}/clients/${clientId}/continue-watching`)).json()) as any;
+      expect(cw.items).toHaveLength(0);
+
+      // 4) Unmarking Episode 4 brings Episode 4 back as Up Next
+      await fetch(`${base}/progress/mark-watched`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId,
+          mediaItemId: seriesId,
+          episodeId: 'ep-4',
+          watched: false,
+        }),
+      });
+
+      cw = (await (await fetch(`${base}/clients/${clientId}/continue-watching`)).json()) as any;
+      expect(cw.items).toHaveLength(1);
+      expect(cw.items[0].episode_id).toBe('ep-4');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      dbManager.close();
+      delete process.env.LMS_DATA_DIR;
+      if (process.cwd() === origCwd) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe('Localized metadata descriptions and actor cast caching', () => {
+  it('fetches, caches, and serves localized titles, overviews with EN fallback, and actor photos per lang', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-loc-test-'));
+    const configDir = path.join(tmpDir, 'data');
+    fs.mkdirSync(configDir, { recursive: true });
+
+    const configManager = new ConfigManager(configDir);
+    configManager.updateConfig({ tmdbApiKey: 'test-tmdb-key' });
+    const paths = configManager.getPaths();
+    const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+    const tmdbProvider = new TmdbProvider(
+      () => configManager.getConfig().tmdbApiKey,
+      paths.metadataCacheDir,
+      paths.postersDir,
+      paths.backdropsDir,
+    );
+    const ffmpegManager = new FfmpegManager(() => configManager.getConfig(), paths.transcodeSessionsDir);
+    const jobManager = new JobManager(dbManager.db, () => configManager.getConfig(), () => paths, tmdbProvider);
+
+    const db = dbManager.db;
+    const now = new Date().toISOString();
+    const movieId = 'movie-loc-1';
+
+    db.prepare(
+      `INSERT INTO media_items (id, type, title, original_title, overview, year, is_animation, genres_json, tmdb_id, match_status, manual_lock, created_at, updated_at)
+       VALUES (?, 'MOVIE', 'Dune', 'Dune', 'Base English overview', 2021, 0, '["Sci-Fi"]', 438631, 'MATCHED', 0, ?, ?)`,
+    ).run(movieId, now, now);
+
+    const originalFetch = globalThis.fetch;
+    const mockedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.themoviedb.org/3/movie/438631')) {
+        const parsed = new URL(url);
+        const lang = parsed.searchParams.get('language');
+        if (lang === 'ru-RU') {
+          return new Response(
+            JSON.stringify({
+              id: 438631,
+              title: 'Дюна',
+              overview: 'Наследник знаменитого дома Атрейдесов отправляется на Арракис.',
+              release_date: '2021-09-15',
+              credits: {
+                cast: [
+                  { id: 1190668, name: 'Тимоти Шаламе', character: 'Пол Атрейдес', profile_path: '/timothee.jpg' },
+                  { id: 505710, name: 'Зендея', character: 'Чани', profile_path: null },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (lang === 'uk-UA') {
+          return new Response(
+            JSON.stringify({
+              id: 438631,
+              title: 'Дюна',
+              overview: '', // empty overview triggers fallback to en-US
+              release_date: '2021-09-15',
+              credits: {
+                cast: [
+                  { id: 1190668, name: 'Тімоті Шаламе', character: 'Пол Атрід', profile_path: '/timothee.jpg' },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 438631,
+            title: 'Dune',
+            overview: 'English TMDB overview for Dune.',
+            release_date: '2021-09-15',
+            credits: {
+              cast: [
+                { id: 1190668, name: 'Timothee Chalamet', character: 'Paul Atreides', profile_path: '/timothee.jpg' },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://image.tmdb.org/t/p/')) {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/jpeg' },
+        });
+      }
+      return originalFetch(input, init);
+    };
+
+    globalThis.fetch = mockedFetch;
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api/v1',
+      createApiRouter({
+        configManager,
+        dbManager,
+        jobManager,
+        ffmpegManager,
+        tmdbProvider,
+      }),
+    );
+
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as import('node:net').AddressInfo;
+      const base = `http://127.0.0.1:${addr.port}/api/v1`;
+
+      const ruRes = (await (await originalFetch(`${base}/media-items/${movieId}?lang=ru`)).json()) as any;
+      expect(ruRes.item.title).toBe('Дюна');
+      expect(ruRes.item.overview).toContain('Арракис');
+      expect(ruRes.cast).toHaveLength(2);
+      expect(ruRes.cast[0].name).toBe('Тимоти Шаламе');
+      expect(ruRes.cast[0].profileUrl).toMatch(/^\/api\/v1\/artwork\/.+$/);
+      expect(ruRes.cast[1].profileUrl).toBeNull();
+
+      // Verify cached actor photo is actually served by /api/v1/artwork/:assetId
+      const artRes = await originalFetch(`http://127.0.0.1:${addr.port}${ruRes.cast[0].profileUrl}`);
+      expect(artRes.status).toBe(200);
+
+      // Ukrainian has empty overview on TMDB -> falls back to English TMDB overview while keeping UK actor name
+      const ukRes = (await (await originalFetch(`${base}/media-items/${movieId}?lang=uk`)).json()) as any;
+      expect(ukRes.item.title).toBe('Дюна');
+      expect(ukRes.item.overview).toBe('English TMDB overview for Dune.');
+      expect(ukRes.cast).toHaveLength(1);
+      expect(ukRes.cast[0].name).toBe('Тімоті Шаламе');
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      dbManager.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

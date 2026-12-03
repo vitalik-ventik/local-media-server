@@ -27,12 +27,16 @@
     <string name="btn_back">Назад</string>
     <string name="btn_play">Дивитися</string>
     <string name="btn_resume">Продовжити</string>
+    <string name="btn_continue">Продовжити</string>
     <string name="btn_next_episode">Наступна серія</string>
+    <string name="btn_watched">Переглянуто</string>
+    <string name="btn_mark_watched">Позначити переглянутою</string>
     <string name="label_season_n">Сезон %1$d</string>
     <string name="label_episode_n">E%1$02d · %2$s</string>
     <string name="label_version">Версія</string>
     <string name="label_original">Оригінал</string>
     <string name="label_optimized">Оптимізована</string>
+    <string name="label_cast">Актори</string>
 
     <!-- Player & Modes -->
     <string name="player_mode">Режим відтворення</string>

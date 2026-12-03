@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Film,
   Home,
   Play,
@@ -8,9 +9,11 @@ import {
   Settings,
   Smile,
   Tv,
+  User,
 } from 'lucide-react';
 import {
   apiFetch,
+  type CastMemberDto,
   type EpisodeDto,
   type MediaFileDto,
   type MediaItemDto,
@@ -85,6 +88,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
   // Detail state
   const [detailItem, setDetailItem] = useState<MediaItemDto | null>(null);
   const [detailFiles, setDetailFiles] = useState<MediaFileDto[]>([]);
+  const [detailCast, setDetailCast] = useState<CastMemberDto[]>([]);
   const [selectedMovieFileId, setSelectedMovieFileId] = useState<string | null>(null);
   const [seasons, setSeasons] = useState<SeasonDto[]>([]);
   const [activeSeasonId, setActiveSeasonId] = useState<string | null>(null);
@@ -103,6 +107,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
     mediaItemId: string;
     episodeId: string | null;
     title: string;
+    seriesTitle?: string;
     subtitleLabel?: string;
     startPositionMs: number;
   } | null>(null);
@@ -137,11 +142,11 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
       .catch(() => {});
   }, []);
 
-  const loadCatalog = async (cId: string | null) => {
+  const loadCatalog = async (cId: string | null, lang: AppLocale = locale) => {
     const [mRes, sRes, cRes, prefRes] = await Promise.all([
-      apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/movies'),
-      apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/series'),
-      apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/cartoons'),
+      apiFetch<{ items: MediaItemDto[] }>(`/api/v1/catalog/movies?lang=${lang}`),
+      apiFetch<{ items: MediaItemDto[] }>(`/api/v1/catalog/series?lang=${lang}`),
+      apiFetch<{ items: MediaItemDto[] }>(`/api/v1/catalog/cartoons?lang=${lang}`),
       apiFetch<{ preferences: any[] }>('/api/v1/track-preferences'),
     ]);
     setMovies(mRes.items);
@@ -157,14 +162,19 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
     }
 
     if (cId) {
-      const cwRes = await apiFetch<{ items: any[] }>(`/api/v1/clients/${cId}/continue-watching`);
+      const cwRes = await apiFetch<{ items: any[] }>(
+        `/api/v1/clients/${cId}/continue-watching?lang=${lang}`,
+      );
       setContinueWatching(cwRes.items);
     }
   };
 
   useEffect(() => {
-    loadCatalog(clientId);
-  }, [clientId]);
+    loadCatalog(clientId, locale);
+    if (detailItem) {
+      void openItemDetail(detailItem, locale);
+    }
+  }, [clientId, locale]);
 
   // Spatial D-pad / keyboard navigation for TV remote ergonomics
   useEffect(() => {
@@ -212,29 +222,34 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
     onChangeLocale?.(next);
   };
 
-  const openItemDetail = async (item: MediaItemDto) => {
+  const openItemDetail = async (item: MediaItemDto, lang: AppLocale = locale) => {
     setDetailItem(item);
+    setDetailCast([]);
     const res = await apiFetch<{
       item: MediaItemDto;
       files: MediaFileDto[];
       seasons: SeasonDto[];
-    }>(`/api/v1/media-items/${item.id}`);
+      cast?: CastMemberDto[];
+    }>(`/api/v1/media-items/${item.id}?lang=${lang}`);
 
+    setDetailItem(res.item);
     setDetailFiles(res.files);
+    setDetailCast(res.cast || []);
     setSelectedMovieFileId(res.files.find((f) => f.availability === 'AVAILABLE')?.id || res.files[0]?.id || null);
     setSeasons(res.seasons);
 
     if (item.type === 'SERIES' && res.seasons.length > 0) {
-      const firstSeason = res.seasons[0];
-      setActiveSeasonId(firstSeason.id);
-      const [epRes, nextRes] = await Promise.all([
-        apiFetch<{ episodes: EpisodeDto[] }>(
-          `/api/v1/seasons/${firstSeason.id}/episodes${clientId ? `?clientId=${clientId}` : ''}`,
-        ),
-        apiFetch<{ nextEpisode: EpisodeDto | null }>(
-          `/api/v1/series/${item.id}/next-episode${clientId ? `?clientId=${clientId}` : ''}`,
-        ),
-      ]);
+      const nextRes = await apiFetch<{ nextEpisode: EpisodeDto | null }>(
+        `/api/v1/series/${item.id}/next-episode${clientId ? `?clientId=${clientId}` : ''}`,
+      );
+      const targetSeason =
+        (nextRes.nextEpisode?.season_number
+          ? res.seasons.find((s) => s.season_number === nextRes.nextEpisode?.season_number)
+          : null) || res.seasons[0];
+      setActiveSeasonId(targetSeason.id);
+      const epRes = await apiFetch<{ episodes: EpisodeDto[] }>(
+        `/api/v1/seasons/${targetSeason.id}/episodes${clientId ? `?clientId=${clientId}` : ''}`,
+      );
       setEpisodes(epRes.episodes);
       setNextEpisode(nextRes.nextEpisode);
     } else {
@@ -251,13 +266,42 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
     setEpisodes(epRes.episodes);
   };
 
+  const toggleEpisodeWatched = async (ep: EpisodeDto) => {
+    if (!clientId || !detailItem) return;
+    const nextWatched = !(ep.progress?.is_completed === 1);
+    await apiFetch('/api/v1/progress/mark-watched', {
+      method: 'POST',
+      body: JSON.stringify({
+        clientId,
+        mediaItemId: detailItem.id,
+        episodeId: ep.id,
+        watched: nextWatched,
+      }),
+    });
+    const seasonToReload = activeSeasonId || ep.season_id;
+    const [epRes, nextRes, cwRes] = await Promise.all([
+      apiFetch<{ episodes: EpisodeDto[] }>(
+        `/api/v1/seasons/${seasonToReload}/episodes?clientId=${clientId}`,
+      ),
+      apiFetch<{ nextEpisode: EpisodeDto | null }>(
+        `/api/v1/series/${detailItem.id}/next-episode?clientId=${clientId}`,
+      ),
+      apiFetch<{ items: any[] }>(`/api/v1/clients/${clientId}/continue-watching`),
+    ]);
+    setEpisodes(epRes.episodes);
+    setNextEpisode(nextRes.nextEpisode);
+    setContinueWatching(cwRes.items);
+  };
+
   const handleSearch = async (q: string) => {
     setSearchQuery(q);
     if (!q.trim()) {
       setSearchResults([]);
       return;
     }
-    const res = await apiFetch<{ items: MediaItemDto[] }>(`/api/v1/search?q=${encodeURIComponent(q)}`);
+    const res = await apiFetch<{ items: MediaItemDto[] }>(
+      `/api/v1/search?q=${encodeURIComponent(q)}&lang=${locale}`,
+    );
     setSearchResults(res.items);
   };
 
@@ -481,6 +525,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                             mediaItemId: detailItem.id,
                             episodeId: nextEpisode.id,
                             title: `${detailItem.title} · S${String(nextEpisode.season_number || 1).padStart(2, '0')}E${String(nextEpisode.episode_number).padStart(2, '0')}`,
+                            seriesTitle: detailItem.title,
                             subtitleLabel: nextEpisode.title,
                             startPositionMs: nextEpisode.progress?.position_ms || 0,
                           })
@@ -544,31 +589,87 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                           ) : null}
                         </div>
 
-                        {playableFile && playableFile.availability === 'AVAILABLE' ? (
-                          <button
-                            onClick={() =>
-                              setActivePlayback({
-                                file: playableFile,
-                                mediaItemId: detailItem.id,
-                                episodeId: ep.id,
-                                title: `${detailItem.title} · E${String(ep.episode_number).padStart(2, '0')}`,
-                                subtitleLabel: ep.title,
-                                startPositionMs: ep.progress && !ep.progress.is_completed ? ep.progress.position_ms : 0,
-                              })
-                            }
-                            className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-                          >
-                            <Play className="h-3.5 w-3.5" />
-                            <span>
-                              {ep.progress && ep.progress.position_ms > 0 && !ep.progress.is_completed
-                                ? strings.details.resume
-                                : strings.details.play}
-                            </span>
-                          </button>
-                        ) : null}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {playableFile && playableFile.availability === 'AVAILABLE' ? (
+                            <button
+                              onClick={() =>
+                                setActivePlayback({
+                                  file: playableFile,
+                                  mediaItemId: detailItem.id,
+                                  episodeId: ep.id,
+                                  title: `${detailItem.title} · E${String(ep.episode_number).padStart(2, '0')}`,
+                                  seriesTitle: detailItem.title,
+                                  subtitleLabel: ep.title,
+                                  startPositionMs: ep.progress && !ep.progress.is_completed ? ep.progress.position_ms : 0,
+                                })
+                              }
+                              className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                              <span>
+                                {ep.progress && ep.progress.position_ms > 0 && !ep.progress.is_completed
+                                  ? strings.details.resume
+                                  : strings.details.play}
+                              </span>
+                            </button>
+                          ) : null}
+
+                          {clientId ? (
+                            <button
+                              onClick={() => {
+                                void toggleEpisodeWatched(ep);
+                              }}
+                              className={`tv-focusable inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium ${
+                                ep.progress?.is_completed
+                                  ? 'border-emerald-500/50 bg-emerald-600/20 text-emerald-300'
+                                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                              }`}
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              <span>
+                                {ep.progress?.is_completed
+                                  ? strings.details.watched
+                                  : strings.details.markWatched}
+                              </span>
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
                     );
                   })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Compact Cast Strip at bottom (localized name + photo only) */}
+            {detailCast.length > 0 ? (
+              <div className="space-y-3">
+                <h2 className="font-display text-lg font-semibold text-white">
+                  {strings.details.cast}
+                </h2>
+                <div className="flex gap-3 overflow-x-auto pb-2">
+                  {detailCast.map((actor) => (
+                    <div
+                      key={actor.id}
+                      className="w-24 shrink-0 overflow-hidden rounded-xl border border-slate-800 bg-[#111827]"
+                    >
+                      <div className="flex h-32 w-24 items-center justify-center bg-slate-900">
+                        {actor.profileUrl ? (
+                          <img
+                            src={actor.profileUrl}
+                            alt={actor.name}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <User className="h-8 w-8 text-slate-600" />
+                        )}
+                      </div>
+                      <p className="line-clamp-2 px-2 py-2 text-center text-xs font-medium text-slate-200">
+                        {actor.name}
+                      </p>
+                    </div>
+                  ))}
                 </div>
               </div>
             ) : null}
@@ -601,6 +702,21 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                         <button
                           key={cw.id}
                           onClick={() => {
+                            if (cw.file) {
+                              const epTag = cw.episode_number
+                                ? `S${String(cw.season_number || 1).padStart(2, '0')}E${String(cw.episode_number).padStart(2, '0')}`
+                                : '';
+                              setActivePlayback({
+                                file: cw.file,
+                                mediaItemId: cw.media_item_id,
+                                episodeId: cw.episode_id || null,
+                                title: epTag ? `${cw.title} · ${epTag}` : cw.title,
+                                seriesTitle: cw.episode_id ? cw.title : undefined,
+                                subtitleLabel: cw.episode_title || undefined,
+                                startPositionMs: cw.position_ms || 0,
+                              });
+                              return;
+                            }
                             const found = allCatalog.find((i) => i.id === cw.media_item_id);
                             if (found) openItemDetail(found);
                           }}
@@ -616,11 +732,13 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
                           <div className="min-w-0 flex-1">
                             <p className="font-display truncate text-sm font-semibold text-white">{cw.title}</p>
                             {cw.episode_number ? (
-                              <p className="text-xs text-slate-400">
-                                S{String(cw.season_number || 1).padStart(2, '0')}E
-                                {String(cw.episode_number).padStart(2, '0')} · {cw.episode_title}
+                              <p className="text-xs text-blue-300 truncate">
+                                {cw.is_up_next ? strings.details.continueEpisode : strings.details.resume} · S{String(cw.season_number || 1).padStart(2, '0')}E
+                                {String(cw.episode_number).padStart(2, '0')} {cw.episode_title ? `· ${cw.episode_title}` : ''}
                               </p>
-                            ) : null}
+                            ) : (
+                              <p className="text-xs text-blue-300 truncate">{strings.details.resume}</p>
+                            )}
                             <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-slate-800">
                               <div
                                 className="h-full bg-blue-500"
@@ -831,6 +949,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
       {/* Video Player Overlay */}
       {activePlayback && clientId ? (
         <VideoPlayerOverlay
+          key={`${activePlayback.mediaItemId}:${activePlayback.episodeId || ''}:${activePlayback.file.id}`}
           clientId={clientId}
           mediaItemId={activePlayback.mediaItemId}
           episodeId={activePlayback.episodeId}
@@ -840,6 +959,34 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
           initialPositionMs={activePlayback.startPositionMs}
           capabilityProfile={activeCapability}
           strings={strings}
+          hasNextEpisode={Boolean(activePlayback.episodeId)}
+          onNextEpisode={
+            activePlayback.episodeId
+              ? async () => {
+                  const res = await apiFetch<{ nextEpisode: EpisodeDto | null }>(
+                    `/api/v1/series/${activePlayback.mediaItemId}/next-episode?clientId=${clientId}`,
+                  ).catch(() => ({ nextEpisode: null }));
+                  const nextEp = res.nextEpisode;
+                  const nextFile = nextEp?.files?.find((f) => f.availability === 'AVAILABLE') || nextEp?.files?.[0];
+                  if (nextEp && nextFile) {
+                    const baseTitle = activePlayback.seriesTitle || activePlayback.title.split(' · ')[0];
+                    setActivePlayback({
+                      file: nextFile,
+                      mediaItemId: activePlayback.mediaItemId,
+                      episodeId: nextEp.id,
+                      title: `${baseTitle} · S${String(nextEp.season_number || 1).padStart(2, '0')}E${String(nextEp.episode_number).padStart(2, '0')}`,
+                      seriesTitle: baseTitle,
+                      subtitleLabel: nextEp.title,
+                      startPositionMs: nextEp.progress && !nextEp.progress.is_completed ? nextEp.progress.position_ms : 0,
+                    });
+                  } else {
+                    setActivePlayback(null);
+                    loadCatalog(clientId);
+                    if (detailItem) openItemDetail(detailItem);
+                  }
+                }
+              : undefined
+          }
           onClose={() => {
             setActivePlayback(null);
             loadCatalog(clientId);

@@ -9,7 +9,11 @@ import { logger } from '../logger.ts';
 import type { DatabaseManager } from '../storage/db.ts';
 import type { JobManager } from '../modules/jobs/jobManager.ts';
 import type { FfmpegManager } from '../modules/transcoding/ffmpegManager.ts';
-import type { TmdbProvider } from '../modules/metadata/tmdbProvider.ts';
+import {
+  normalizeMetaLang,
+  type SupportedMetaLang,
+  type TmdbProvider,
+} from '../modules/metadata/tmdbProvider.ts';
 import {
   DEFAULT_ANDROID_TV_CAPABILITY,
   DEFAULT_BROWSER_CAPABILITY,
@@ -422,8 +426,118 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     }),
   );
 
+  const getRequestLang = (req: Request): SupportedMetaLang =>
+    normalizeMetaLang(req.query.lang ? String(req.query.lang) : configManager.getConfig().uiLanguage);
+
+  const mapCastForResponse = (castJson: string | null | undefined) => {
+    try {
+      const parsed = JSON.parse(castJson || '[]') as Array<{
+        tmdbPersonId?: number;
+        name: string;
+        character?: string | null;
+        profileAssetId?: string | null;
+      }>;
+      return parsed
+        .filter((c) => c && c.name)
+        .map((c, idx) => ({
+          id: String(c.tmdbPersonId || idx),
+          name: c.name,
+          character: c.character || null,
+          profileUrl: c.profileAssetId ? `/api/v1/artwork/${c.profileAssetId}` : null,
+        }));
+    } catch {
+      return [];
+    }
+  };
+
+  const ensureLocalizedItemAndCast = async (item: any, lang: SupportedMetaLang) => {
+    let workingItem = item;
+    let loc = db
+      .prepare('SELECT * FROM media_item_localizations WHERE media_item_id = ? AND lang = ?')
+      .get(workingItem.id, lang) as
+      | { title: string; overview: string; cast_json: string }
+      | undefined;
+
+    // Best-effort match if TMDB key was added after initial library scan
+    if (!workingItem.tmdb_id && !workingItem.manual_lock && tmdbProvider.isConfigured()) {
+      const hits = await tmdbProvider.search(workingItem.title, workingItem.type, workingItem.year, lang);
+      if (hits.length > 0 && hits[0].tmdbId) {
+        const hit = hits[0];
+        const newPosterId = workingItem.poster_asset_id
+          ? null
+          : await tmdbProvider.cacheArtwork(db, 'POSTER', hit.posterPath);
+        const newBackdropId = workingItem.backdrop_asset_id
+          ? null
+          : await tmdbProvider.cacheArtwork(db, 'BACKDROP', hit.backdropPath);
+        db.prepare(
+          `UPDATE media_items
+           SET tmdb_id = ?,
+               poster_asset_id = COALESCE(poster_asset_id, ?),
+               backdrop_asset_id = COALESCE(backdrop_asset_id, ?),
+               match_status = 'MATCHED',
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(hit.tmdbId, newPosterId, newBackdropId, new Date().toISOString(), workingItem.id);
+        workingItem = db.prepare('SELECT * FROM media_items WHERE id = ?').get(workingItem.id) as any;
+      }
+    }
+
+    if (!loc && workingItem.tmdb_id && tmdbProvider.isConfigured()) {
+      const details = await tmdbProvider.getDetails(Number(workingItem.tmdb_id), workingItem.type, lang);
+      if (details) {
+        let resolvedOverview = details.overview?.trim() || '';
+        if (!resolvedOverview && lang !== 'en') {
+          const enDetails = await tmdbProvider.getDetails(Number(workingItem.tmdb_id), workingItem.type, 'en');
+          resolvedOverview = enDetails?.overview?.trim() || workingItem.overview || '';
+        }
+        const resolvedTitle = details.title?.trim() || workingItem.title;
+
+        const storedCast: Array<{
+          tmdbPersonId: number;
+          name: string;
+          character: string | null;
+          profileAssetId: string | null;
+        }> = [];
+        for (const member of (details.cast || []).slice(0, 12)) {
+          const profileAssetId = member.profilePath
+            ? await tmdbProvider.cacheArtwork(db, 'PROFILE', member.profilePath)
+            : null;
+          storedCast.push({
+            tmdbPersonId: member.tmdbPersonId,
+            name: member.name,
+            character: member.character,
+            profileAssetId,
+          });
+        }
+
+        const now = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO media_item_localizations (media_item_id, lang, title, overview, cast_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(media_item_id, lang) DO UPDATE SET
+             title = excluded.title,
+             overview = excluded.overview,
+             cast_json = excluded.cast_json,
+             updated_at = excluded.updated_at`,
+        ).run(workingItem.id, lang, resolvedTitle, resolvedOverview, JSON.stringify(storedCast), now);
+
+        loc = {
+          title: resolvedTitle,
+          overview: resolvedOverview,
+          cast_json: JSON.stringify(storedCast),
+        };
+      }
+    }
+
+    return {
+      item: workingItem,
+      loc,
+      cast: mapCastForResponse(loc?.cast_json),
+    };
+  };
+
   // ==================== Catalog (Movies, Series, Cartoons, Search) ====================
-  const enrichItemRow = (item: any) => {
+  const enrichItemRow = (item: any, lang?: SupportedMetaLang, preloadedLoc?: { title?: string; overview?: string } | null) => {
     const fileStats = db
       .prepare(
         `SELECT COUNT(*) as file_count,
@@ -433,8 +547,19 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       )
       .get(item.id) as { file_count: number; available_count: number; optimized_count: number };
 
+    const loc =
+      preloadedLoc !== undefined
+        ? preloadedLoc
+        : lang
+          ? (db
+              .prepare('SELECT title, overview FROM media_item_localizations WHERE media_item_id = ? AND lang = ?')
+              .get(item.id, lang) as { title?: string; overview?: string } | undefined)
+          : null;
+
     return {
       ...item,
+      title: loc?.title?.trim() ? loc.title : item.title,
+      overview: loc?.overview?.trim() ? loc.overview : item.overview,
       is_animation: item.is_animation === 1,
       manual_lock: item.manual_lock === 1,
       genres: JSON.parse(item.genres_json || '[]'),
@@ -447,34 +572,38 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   };
 
   router.get('/catalog/movies', (req, res) => {
+    const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map(enrichItemRow) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
   });
 
   router.get('/catalog/series', (req, res) => {
+    const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map(enrichItemRow) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
   });
 
   router.get('/catalog/cartoons', (req, res) => {
+    const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     // APP-003: Cartoons aggregates animation content across libraries
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map(enrichItemRow) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
   });
 
   router.get('/search', (req, res) => {
+    const lang = getRequestLang(req);
     const q = String(req.query.q || '').trim();
     if (!q) {
       res.json({ items: [] });
@@ -483,12 +612,15 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const pattern = `%${q}%`;
     const rows = db
       .prepare(
-        `SELECT * FROM media_items
-         WHERE title LIKE ? OR original_title LIKE ? OR overview LIKE ?
-         ORDER BY title ASC LIMIT 50`,
+        `SELECT DISTINCT mi.*
+         FROM media_items mi
+         LEFT JOIN media_item_localizations mil ON mil.media_item_id = mi.id
+         WHERE mi.title LIKE ? OR mi.original_title LIKE ? OR mi.overview LIKE ?
+            OR mil.title LIKE ? OR mil.overview LIKE ?
+         ORDER BY mi.title ASC LIMIT 50`,
       )
-      .all(pattern, pattern, pattern) as any[];
-    res.json({ items: rows.map(enrichItemRow) });
+      .all(pattern, pattern, pattern, pattern, pattern) as any[];
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
   });
 
   const attachFileDetails = (f: any) => {
@@ -506,23 +638,30 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     };
   };
 
-  router.get('/media-items/:mediaItemId', (req, res) => {
-    const item = db.prepare('SELECT * FROM media_items WHERE id = ?').get(paramStr(req.params.mediaItemId)) as any;
-    if (!item) throw new AppError('NOT_FOUND', 'Media item not found.', 404);
+  router.get(
+    '/media-items/:mediaItemId',
+    asyncHandler(async (req, res) => {
+      const lang = getRequestLang(req);
+      const rawItem = db.prepare('SELECT * FROM media_items WHERE id = ?').get(paramStr(req.params.mediaItemId)) as any;
+      if (!rawItem) throw new AppError('NOT_FOUND', 'Media item not found.', 404);
 
-    const files = db
-      .prepare('SELECT * FROM media_files WHERE media_item_id = ? ORDER BY file_kind ASC, created_at ASC')
-      .all(item.id) as any[];
-    const seasons = db
-      .prepare('SELECT * FROM seasons WHERE series_id = ? ORDER BY season_number ASC')
-      .all(item.id) as any[];
+      const { item, loc, cast } = await ensureLocalizedItemAndCast(rawItem, lang);
 
-    res.json({
-      item: enrichItemRow(item),
-      files: files.map(attachFileDetails),
-      seasons,
-    });
-  });
+      const files = db
+        .prepare('SELECT * FROM media_files WHERE media_item_id = ? ORDER BY file_kind ASC, created_at ASC')
+        .all(item.id) as any[];
+      const seasons = db
+        .prepare('SELECT * FROM seasons WHERE series_id = ? ORDER BY season_number ASC')
+        .all(item.id) as any[];
+
+      res.json({
+        item: enrichItemRow(item, lang, loc || null),
+        files: files.map(attachFileDetails),
+        seasons,
+        cast,
+      });
+    }),
+  );
 
   router.get('/series/:seriesId/seasons', (req, res) => {
     const seasons = db
@@ -678,8 +817,9 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       const q = String(req.query.q || '').trim();
       const type = req.query.type === 'SERIES' ? 'SERIES' : 'MOVIE';
       const year = req.query.year ? Number(req.query.year) : null;
+      const lang = getRequestLang(req);
       if (!q) throw new AppError('VALIDATION_ERROR', 'Query q is required.');
-      const results = await tmdbProvider.search(q, type, year);
+      const results = await tmdbProvider.search(q, type, year, lang);
       res.json({ configured: tmdbProvider.isConfigured(), results });
     }),
   );
@@ -691,11 +831,12 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       const mediaItemId = paramStr(req.params.mediaItemId);
       const item = db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId) as any;
       if (!item) throw new AppError('NOT_FOUND', 'Media item not found.', 404);
-      const { tmdbId, type } = req.body || {};
+      const { tmdbId, type, lang: rawLang } = req.body || {};
       if (!tmdbId) throw new AppError('VALIDATION_ERROR', 'tmdbId is required.');
 
+      const lang = normalizeMetaLang(rawLang || configManager.getConfig().uiLanguage);
       const targetType = type === 'SERIES' ? 'SERIES' : item.type;
-      const details = await tmdbProvider.getDetails(Number(tmdbId), targetType);
+      const details = await tmdbProvider.getDetails(Number(tmdbId), targetType, lang);
       if (!details) {
         throw new AppError('METADATA_PROVIDER_ERROR', 'Could not retrieve TMDB metadata (check API key/network).', 502);
       }
@@ -729,7 +870,11 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         mediaItemId,
       );
 
-      res.json({ item: enrichItemRow(db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId)) });
+      db.prepare('DELETE FROM media_item_localizations WHERE media_item_id = ?').run(mediaItemId);
+      const updatedRaw = db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId) as any;
+      const { loc } = await ensureLocalizedItemAndCast(updatedRaw, lang);
+
+      res.json({ item: enrichItemRow(updatedRaw, lang, loc || null) });
     }),
   );
 
@@ -760,6 +905,14 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       new Date().toISOString(),
       mediaItemId,
     );
+    if (title || overview !== undefined) {
+      db.prepare(
+        `UPDATE media_item_localizations
+         SET title = COALESCE(?, title),
+             overview = COALESCE(?, overview)
+         WHERE media_item_id = ?`,
+      ).run(title || null, overview !== undefined ? String(overview) : null, mediaItemId);
+    }
     res.json({ item: enrichItemRow(db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId)) });
   });
 
@@ -1369,6 +1522,90 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     }),
   );
 
+  const pickBestAvailableFile = (files: any[]) => {
+    const available = files.filter((f) => f.availability === 'AVAILABLE');
+    const pool = available.length > 0 ? available : files;
+    if (pool.length === 0) return null;
+    const chosen = pool.find((f) => f.file_kind === 'ORIGINAL') || pool[0];
+    return attachFileDetails(chosen);
+  };
+
+  const resolveSeriesResumeTarget = (seriesId: string, clientId: string | null) => {
+    const allEpisodes = db
+      .prepare(
+        `SELECT ep.*, s.season_number
+         FROM episodes ep
+         JOIN seasons s ON s.id = ep.season_id
+         WHERE ep.series_id = ?
+         ORDER BY s.season_number ASC, ep.episode_number ASC`,
+      )
+      .all(seriesId) as any[];
+
+    if (allEpisodes.length === 0) return null;
+
+    if (!clientId) {
+      const files = db.prepare('SELECT * FROM media_files WHERE episode_id = ?').all(allEpisodes[0].id) as any[];
+      return {
+        episode: { ...allEpisodes[0], position_ms: 0, is_completed: 0, files: files.map(attachFileDetails) },
+        isUpNext: true,
+        lastWatchedAt: null as string | null,
+      };
+    }
+
+    const progressRows = db
+      .prepare('SELECT * FROM playback_progress WHERE client_device_id = ? AND media_item_id = ? ORDER BY last_watched_at DESC')
+      .all(clientId, seriesId) as any[];
+
+    if (progressRows.length === 0) {
+      const files = db.prepare('SELECT * FROM media_files WHERE episode_id = ?').all(allEpisodes[0].id) as any[];
+      return {
+        episode: { ...allEpisodes[0], position_ms: 0, is_completed: 0, files: files.map(attachFileDetails) },
+        isUpNext: true,
+        lastWatchedAt: null as string | null,
+      };
+    }
+
+    const progressByEpId = new Map<string, any>();
+    for (const p of progressRows) {
+      if (p.episode_id && !progressByEpId.has(p.episode_id)) {
+        progressByEpId.set(p.episode_id, p);
+      }
+    }
+
+    const latest = progressRows[0];
+    const idx = allEpisodes.findIndex((e) => e.id === latest.episode_id);
+    let targetEp: any = null;
+    let isUpNext = false;
+
+    if (idx >= 0 && latest.is_completed === 0 && latest.position_ms > 0) {
+      targetEp = allEpisodes[idx];
+      isUpNext = false;
+    } else {
+      const searchFrom = idx >= 0 ? idx + 1 : 0;
+      targetEp =
+        allEpisodes.slice(searchFrom).find((e) => progressByEpId.get(e.id)?.is_completed !== 1) ||
+        null;
+      isUpNext = true;
+    }
+
+    if (!targetEp) return null;
+
+    const epProgress = progressByEpId.get(targetEp.id);
+    const files = db.prepare('SELECT * FROM media_files WHERE episode_id = ?').all(targetEp.id) as any[];
+    return {
+      episode: {
+        ...targetEp,
+        position_ms: epProgress && epProgress.is_completed === 0 ? epProgress.position_ms : 0,
+        duration_ms: epProgress?.duration_ms || 0,
+        is_completed: epProgress?.is_completed || 0,
+        progress: epProgress || null,
+        files: files.map(attachFileDetails),
+      },
+      isUpNext,
+      lastWatchedAt: latest.last_watched_at as string,
+    };
+  };
+
   // ==================== Progress, Continue Watching, Next Episode ====================
   router.put('/progress', (req, res) => {
     const { clientId, mediaItemId, episodeId = null, positionMs, durationMs } = req.body || {};
@@ -1401,77 +1638,127 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     res.json({ saved: true, isCompleted: isCompleted === 1 });
   });
 
+  router.post('/progress/mark-watched', (req, res) => {
+    const { clientId, mediaItemId, episodeId = null, watched = true } = req.body || {};
+    if (!clientId || !mediaItemId) {
+      throw new AppError('VALIDATION_ERROR', 'clientId and mediaItemId are required.');
+    }
+
+    const epKey = episodeId || '';
+    if (!watched) {
+      db.prepare('DELETE FROM playback_progress WHERE client_device_id = ? AND media_item_id = ? AND episode_key = ?').run(
+        clientId,
+        mediaItemId,
+        epKey,
+      );
+      res.json({ saved: true, isCompleted: false });
+      return;
+    }
+
+    const fileRow = episodeId
+      ? (db.prepare('SELECT duration_seconds FROM media_files WHERE episode_id = ? LIMIT 1').get(episodeId) as any)
+      : (db.prepare('SELECT duration_seconds FROM media_files WHERE media_item_id = ? LIMIT 1').get(mediaItemId) as any);
+    const durMs = Math.max(1000, Math.round((Number(fileRow?.duration_seconds) || 60) * 1000));
+    const now = new Date().toISOString();
+
+    const existing = db
+      .prepare('SELECT id FROM playback_progress WHERE client_device_id = ? AND media_item_id = ? AND episode_key = ?')
+      .get(clientId, mediaItemId, epKey) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE playback_progress SET position_ms = ?, duration_ms = ?, is_completed = 1, last_watched_at = ? WHERE id = ?`,
+      ).run(durMs, durMs, now, existing.id);
+    } else {
+      db.prepare(
+        `INSERT INTO playback_progress (id, client_device_id, media_item_id, episode_id, episode_key, position_ms, duration_ms, is_completed, last_watched_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ).run(uuidv4(), clientId, mediaItemId, episodeId, epKey, durMs, durMs, now);
+    }
+
+    res.json({ saved: true, isCompleted: true });
+  });
+
   router.get('/clients/:clientId/continue-watching', (req, res) => {
-    const rows = db
+    const clientId = paramStr(req.params.clientId);
+    const lang = getRequestLang(req);
+    const recentProgress = db
       .prepare(
-        `SELECT pp.*, mi.title, mi.type, mi.year, mi.poster_asset_id, mi.backdrop_asset_id,
-                ep.episode_number, ep.title as episode_title, s.season_number
+        `SELECT pp.*, mi.title, mi.type, mi.year, mi.poster_asset_id, mi.backdrop_asset_id
          FROM playback_progress pp
          JOIN media_items mi ON mi.id = pp.media_item_id
-         LEFT JOIN episodes ep ON ep.id = pp.episode_id
-         LEFT JOIN seasons s ON s.id = ep.season_id
-         WHERE pp.client_device_id = ? AND pp.is_completed = 0 AND pp.position_ms > 0
-         ORDER BY pp.last_watched_at DESC
-         LIMIT 20`,
+         WHERE pp.client_device_id = ?
+         ORDER BY pp.last_watched_at DESC`,
       )
-      .all(paramStr(req.params.clientId)) as any[];
+      .all(clientId) as any[];
 
-    res.json({
-      items: rows.map((r) => ({
-        ...r,
-        posterUrl: r.poster_asset_id ? `/api/v1/artwork/${r.poster_asset_id}` : null,
-        backdropUrl: r.backdrop_asset_id ? `/api/v1/artwork/${r.backdrop_asset_id}` : null,
-      })),
-    });
+    const seenMediaIds = new Set<string>();
+    const items: any[] = [];
+
+    for (const row of recentProgress) {
+      if (seenMediaIds.has(row.media_item_id)) continue;
+      seenMediaIds.add(row.media_item_id);
+
+      const locRow = db
+        .prepare('SELECT title FROM media_item_localizations WHERE media_item_id = ? AND lang = ?')
+        .get(row.media_item_id, lang) as { title?: string } | undefined;
+      const localizedTitle = locRow?.title?.trim() ? locRow.title : row.title;
+
+      if (row.type === 'SERIES') {
+        const resolved = resolveSeriesResumeTarget(row.media_item_id, clientId);
+        if (!resolved) continue; // Series completely finished
+
+        const ep = resolved.episode;
+        const bestFile = pickBestAvailableFile(ep.files);
+        if (!bestFile) continue;
+
+        items.push({
+          id: `${row.media_item_id}:${ep.id}`,
+          media_item_id: row.media_item_id,
+          episode_id: ep.id,
+          title: localizedTitle,
+          type: row.type,
+          year: row.year,
+          posterUrl: row.poster_asset_id ? `/api/v1/artwork/${row.poster_asset_id}` : null,
+          backdropUrl: row.backdrop_asset_id ? `/api/v1/artwork/${row.backdrop_asset_id}` : null,
+          position_ms: ep.position_ms || 0,
+          duration_ms: ep.duration_ms || Math.round((bestFile.duration_seconds || 0) * 1000),
+          season_number: ep.season_number,
+          episode_number: ep.episode_number,
+          episode_title: ep.title,
+          is_up_next: resolved.isUpNext,
+          last_watched_at: row.last_watched_at,
+          file: bestFile,
+        });
+      } else {
+        if (row.is_completed === 1 || row.position_ms <= 0) continue;
+        const movieFiles = db
+          .prepare('SELECT * FROM media_files WHERE media_item_id = ? ORDER BY file_kind ASC, created_at ASC')
+          .all(row.media_item_id) as any[];
+        const bestFile = pickBestAvailableFile(movieFiles);
+        if (!bestFile) continue;
+
+        items.push({
+          ...row,
+          title: localizedTitle,
+          posterUrl: row.poster_asset_id ? `/api/v1/artwork/${row.poster_asset_id}` : null,
+          backdropUrl: row.backdrop_asset_id ? `/api/v1/artwork/${row.backdrop_asset_id}` : null,
+          is_up_next: false,
+          file: bestFile,
+        });
+      }
+
+      if (items.length >= 20) break;
+    }
+
+    res.json({ items });
   });
 
   router.get('/series/:seriesId/next-episode', (req, res) => {
     const seriesId = paramStr(req.params.seriesId);
     const clientId = req.query.clientId ? String(req.query.clientId) : null;
-
-    const allEpisodes = db
-      .prepare(
-        `SELECT ep.*, s.season_number
-         FROM episodes ep
-         JOIN seasons s ON s.id = ep.season_id
-         WHERE ep.series_id = ?
-         ORDER BY s.season_number ASC, ep.episode_number ASC`,
-      )
-      .all(seriesId) as any[];
-
-    if (allEpisodes.length === 0) {
-      res.json({ nextEpisode: null });
-      return;
-    }
-
-    if (!clientId) {
-      const files = db.prepare('SELECT * FROM media_files WHERE episode_id = ?').all(allEpisodes[0].id) as any[];
-      res.json({ nextEpisode: { ...allEpisodes[0], files: files.map(attachFileDetails) } });
-      return;
-    }
-
-    const progressRows = db
-      .prepare('SELECT * FROM playback_progress WHERE client_device_id = ? AND media_item_id = ? ORDER BY last_watched_at DESC')
-      .all(clientId, seriesId) as any[];
-
-    let targetEp = allEpisodes[0];
-    if (progressRows.length > 0) {
-      const latest = progressRows[0];
-      const idx = allEpisodes.findIndex((e) => e.id === latest.episode_id);
-      if (idx >= 0) {
-        if (latest.is_completed === 0) {
-          targetEp = allEpisodes[idx];
-        } else if (idx + 1 < allEpisodes.length) {
-          targetEp = allEpisodes[idx + 1];
-        } else {
-          res.json({ nextEpisode: null });
-          return;
-        }
-      }
-    }
-
-    const files = db.prepare('SELECT * FROM media_files WHERE episode_id = ?').all(targetEp.id) as any[];
-    res.json({ nextEpisode: { ...targetEp, files: files.map(attachFileDetails) } });
+    const resolved = resolveSeriesResumeTarget(seriesId, clientId);
+    res.json({ nextEpisode: resolved ? resolved.episode : null });
   });
 
   // ==================== Track Preferences ====================

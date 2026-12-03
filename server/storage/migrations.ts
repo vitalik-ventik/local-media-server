@@ -240,4 +240,21 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 2,
+    name: 'localized_metadata_and_cast',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS media_item_localizations (
+          media_item_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+          lang TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          overview TEXT NOT NULL DEFAULT '',
+          cast_json TEXT NOT NULL DEFAULT '[]',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (media_item_id, lang)
+        );
+      `);
+    },
+  },
 ];

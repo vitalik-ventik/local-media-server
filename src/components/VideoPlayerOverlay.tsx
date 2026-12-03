@@ -7,6 +7,7 @@ import {
   Loader2,
   Pause,
   Play,
+  SkipForward,
   SlidersHorizontal,
   AlertTriangle,
 } from 'lucide-react';
@@ -28,6 +29,8 @@ interface VideoPlayerOverlayProps {
   initialPositionMs: number;
   capabilityProfile: Record<string, unknown>;
   strings: TvStrings;
+  hasNextEpisode?: boolean;
+  onNextEpisode?: () => void;
   onClose: () => void;
 }
 
@@ -41,6 +44,8 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
   initialPositionMs,
   capabilityProfile,
   strings,
+  hasNextEpisode = false,
+  onNextEpisode,
   onClose,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -341,6 +346,26 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
     onClose();
   };
 
+  const handleCompleteAndNext = async () => {
+    await apiFetch('/api/v1/progress/mark-watched', {
+      method: 'POST',
+      body: JSON.stringify({
+        clientId,
+        mediaItemId,
+        episodeId,
+        watched: true,
+      }),
+    }).catch(() => {});
+    if (session) {
+      await apiFetch(`/api/v1/playback/sessions/${session.sessionId}`, { method: 'DELETE' }).catch(() => {});
+    }
+    if (onNextEpisode) {
+      onNextEpisode();
+    } else {
+      onClose();
+    }
+  };
+
   const formatTime = (sec: number) => {
     const s = Math.max(0, Math.floor(sec));
     const m = Math.floor(s / 60);
@@ -410,6 +435,16 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
             <SlidersHorizontal className="h-4 w-4" />
             <span>{strings.player.modeLabel}</span>
           </button>
+
+          {hasNextEpisode && onNextEpisode ? (
+            <button
+              onClick={handleCompleteAndNext}
+              className="tv-focusable inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-500 whitespace-nowrap"
+            >
+              <SkipForward className="h-4 w-4" />
+              <span>{strings.details.nextEpisode}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -438,6 +473,9 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
           }}
           onError={() => {
             setErrorMsg(strings.player.errorBanner);
+          }}
+          onEnded={() => {
+            void handleCompleteAndNext();
           }}
         >
           {activeVttUrl ? (
