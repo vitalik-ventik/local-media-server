@@ -2,9 +2,11 @@ package com.localmediaserver.tv.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -25,7 +27,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -33,16 +38,20 @@ import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -72,13 +81,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private enum class TvTab(val titleRes: Int) {
-    HOME(R.string.nav_home),
-    MOVIES(R.string.nav_movies),
-    SERIES(R.string.nav_series),
-    CARTOONS(R.string.nav_cartoons),
-    SEARCH(R.string.nav_search),
-    SETTINGS(R.string.nav_settings)
+/** Side rail sections, top to bottom; Settings sits apart at the bottom of the rail. */
+private enum class TvTab(val titleRes: Int, val icon: ImageVector) {
+    SEARCH(R.string.nav_search, Icons.Default.Search),
+    HOME(R.string.nav_home, Icons.Default.Home),
+    MOVIES(R.string.nav_movies, Icons.Default.Movie),
+    SERIES(R.string.nav_series, Icons.Default.Tv),
+    CARTOONS(R.string.nav_cartoons, Icons.Default.Animation),
+    SETTINGS(R.string.nav_settings, Icons.Default.Settings)
 }
 
 private data class ActivePlaybackRequest(
@@ -378,66 +388,15 @@ fun TvApp(
                         restoreFocusKey = null
                         activeTab = TvTab.HOME
                     }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 36.dp, vertical = 24.dp)
-                    ) {
-                // Top Bar with Navigation Tabs + Update Notification Pill
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    val availRelease = (updateResult as? UpdateCheckResult.UpdateAvailable)?.release
+                    Box(modifier = Modifier.fillMaxSize()) {
+                // Content sits right of the collapsed rail, inside the TV-safe area;
+                // lists add FOCUS_ROOM themselves so focused cards are never cut off
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = CONTENT_START, end = SAFE_END - FOCUS_ROOM, top = SAFE_TOP - FOCUS_ROOM)
                 ) {
-                    Column {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        connectedServerName?.let { name ->
-                            Text(
-                                text = stringResource(R.string.server_connected, name),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val availRelease = (updateResult as? UpdateCheckResult.UpdateAvailable)?.release
-                        if (availRelease != null && activeTab != TvTab.SETTINGS) {
-                            FocusableActionButton(
-                                onClick = { activeTab = TvTab.SETTINGS },
-                                containerColor = Color(0xFF065F46)
-                            ) {
-                                Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(stringResource(R.string.update_available_banner, availRelease.versionName))
-                            }
-                        }
-
-                        TvTab.entries.forEach { tab ->
-                            val isSelected = activeTab == tab
-                            FocusableTabButton(
-                                selected = isSelected,
-                                label = stringResource(tab.titleRes),
-                                onClick = {
-                                    if (activeTab != tab) restoreFocusKey = null
-                                    activeTab = tab
-                                }
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(24.dp))
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val onFocusRestored = { restoreFocusKey = null }
                     when (activeTab) {
                         TvTab.HOME -> HomeTabContent(
@@ -455,6 +414,7 @@ fun TvApp(
                             onRefresh = { refreshLibraryData(apiClient, registeredClientId) }
                         )
                         TvTab.MOVIES -> CatalogGridContent(
+                            title = stringResource(R.string.nav_movies),
                             items = movies.items,
                             isLoading = libraryLoading,
                             isLoadingMore = movies.loadingMore,
@@ -465,6 +425,7 @@ fun TvApp(
                             onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.SERIES -> CatalogGridContent(
+                            title = stringResource(R.string.nav_series),
                             items = series.items,
                             isLoading = libraryLoading,
                             isLoadingMore = series.loadingMore,
@@ -475,6 +436,7 @@ fun TvApp(
                             onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.CARTOONS -> CatalogGridContent(
+                            title = stringResource(R.string.nav_cartoons),
                             items = cartoons.items,
                             isLoading = libraryLoading,
                             isLoadingMore = cartoons.loadingMore,
@@ -574,6 +536,16 @@ fun TvApp(
                         )
                     }
                 }
+                // Drawn last so its expanded labels cover the content instead of pushing it aside
+                SideRail(
+                    activeTab = activeTab,
+                    serverName = connectedServerName,
+                    updateAvailable = availRelease != null,
+                    onSelect = { tab ->
+                        if (activeTab != tab) restoreFocusKey = null
+                        activeTab = tab
+                    }
+                )
             }
                 }
             }
@@ -582,6 +554,26 @@ fun TvApp(
 }
 
 private const val SEARCH_DEBOUNCE_MS = 350L
+
+// TV-safe area: televisions may crop the picture edges (overscan), so text and focusable
+// items stay inside these margins of a 960x540 dp screen.
+private val SAFE_TOP = 27.dp
+private val SAFE_BOTTOM = 27.dp
+private val SAFE_END = 48.dp
+private val RAIL_WIDTH = 88.dp
+private val RAIL_EXPANDED_WIDTH = 240.dp
+/** Left edge of the screen content, right of the collapsed side rail. */
+private val CONTENT_START = 104.dp
+
+/**
+ * A focused card grows by FOCUS_SCALE. Lazy rows and grids clip their children,
+ * so every list of scaling cards keeps FOCUS_ROOM free around its items: the grown
+ * card and its white frame then stay whole at the first/last column and the top row.
+ */
+private const val FOCUS_SCALE = 1.05f
+private val FOCUS_ROOM = 8.dp
+private val FOCUS_FRAME = 3.dp
+private val POSTER_WIDTH = 120.dp
 private const val CATALOG_PAGE_SIZE = 60
 /** Start loading the next page when focus gets within this many items of the end. */
 private const val LOAD_MORE_THRESHOLD = 12
@@ -804,6 +796,154 @@ private fun ServerConnectionScreen(
     }
 }
 
+/**
+ * Section navigation on the left. Collapsed it shows icons only; while it holds focus it
+ * widens over the content to show labels. Moving left into it lands on the current section.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun SideRail(
+    activeTab: TvTab,
+    serverName: String?,
+    updateAvailable: Boolean,
+    onSelect: (TvTab) -> Unit
+) {
+    val requesters = remember { TvTab.entries.associateWith { FocusRequester() } }
+    var expanded by remember { mutableStateOf(false) }
+    val width by animateDpAsState(if (expanded) RAIL_EXPANDED_WIDTH else RAIL_WIDTH, label = "railWidth")
+    val background = MaterialTheme.colorScheme.background
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(width)
+            .then(
+                if (expanded) {
+                    Modifier.background(
+                        Brush.horizontalGradient(
+                            0f to background,
+                            0.8f to background.copy(alpha = 0.97f),
+                            1f to background.copy(alpha = 0f)
+                        )
+                    )
+                } else Modifier
+            )
+            .padding(start = 22.dp, end = if (expanded) 28.dp else 22.dp, top = SAFE_TOP, bottom = SAFE_BOTTOM)
+            .onFocusChanged { expanded = it.hasFocus }
+            .focusProperties { enter = { requesters.getValue(activeTab) } }
+            .focusGroup(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(44.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .padding(6.dp)
+                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(9.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("LM", color = Color(0xFF04131E), fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.labelLarge)
+            }
+            if (expanded) {
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (serverName != null) {
+                        Text(
+                            text = serverName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        TvTab.entries.forEach { tab ->
+            if (tab == TvTab.SETTINGS) Spacer(Modifier.weight(1f))
+            SideRailItem(
+                tab = tab,
+                selected = tab == activeTab,
+                expanded = expanded,
+                showDot = tab == TvTab.SETTINGS && updateAvailable,
+                requester = requesters.getValue(tab),
+                onClick = { onSelect(tab) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SideRailItem(
+    tab: TvTab,
+    selected: Boolean,
+    expanded: Boolean,
+    showDot: Boolean,
+    requester: FocusRequester,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val contentColor = when {
+        focused -> Color(0xFF0B0F14)
+        selected -> Color.White
+        else -> Color(0xFF8A94A6)
+    }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.14f)
+            else -> Color.Transparent
+        },
+        modifier = Modifier
+            .height(44.dp)
+            .then(if (expanded) Modifier.fillMaxWidth() else Modifier.width(44.dp))
+            .focusRequester(requester)
+            .onFocusChanged { focused = it.isFocused }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp)
+        ) {
+            Box {
+                Icon(
+                    imageVector = tab.icon,
+                    contentDescription = stringResource(tab.titleRes),
+                    tint = contentColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                if (showDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-3).dp)
+                            .size(8.dp)
+                            .background(Color(0xFF4ADE80), RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+            if (expanded) {
+                Spacer(Modifier.width(14.dp))
+                Text(
+                    text = stringResource(tab.titleRes),
+                    color = contentColor,
+                    fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun HomeTabContent(
     continueWatching: List<ContinueWatchingItemModel>,
@@ -819,10 +959,16 @@ private fun HomeTabContent(
     onStartPlayback: (ActivePlaybackRequest, focusKey: String) -> Unit,
     onRefresh: () -> Unit
 ) {
-    LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(24.dp)) {
+    LazyColumn(
+        state = listState,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(top = FOCUS_ROOM, bottom = SAFE_BOTTOM)
+    ) {
         if (hasError) {
             item(key = "library-error") {
-                LibraryErrorBanner(onRetry = onRefresh)
+                Box(Modifier.padding(horizontal = FOCUS_ROOM)) {
+                    LibraryErrorBanner(onRetry = onRefresh)
+                }
             }
         }
 
@@ -831,10 +977,14 @@ private fun HomeTabContent(
                 Text(
                     text = stringResource(R.string.section_continue_watching),
                     style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = FOCUS_ROOM)
                 )
-                Spacer(Modifier.height(12.dp))
-                LazyRow(state = continueRowState, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                LazyRow(
+                    state = continueRowState,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(FOCUS_ROOM + 4.dp)
+                ) {
                     items(continueWatching, key = { "${it.mediaItemId}:${it.episodeId ?: ""}" }) { cw ->
                         val focusKey = "cw:${cw.mediaItemId}"
                         ContinueWatchingCard(
@@ -872,7 +1022,7 @@ private fun HomeTabContent(
 
         item(key = "recent-header") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = FOCUS_ROOM),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -900,6 +1050,7 @@ private fun HomeTabContent(
 
         if (recentlyAdded.isEmpty()) {
             item(key = "recent-empty") {
+                Box(Modifier.padding(horizontal = FOCUS_ROOM)) {
                 if (isLoading) {
                     CircularProgressIndicator()
                 } else {
@@ -909,14 +1060,20 @@ private fun HomeTabContent(
                         style = MaterialTheme.typography.bodyLarge
                     )
                 }
+                }
             }
         } else {
             item(key = "recent-row") {
-                LazyRow(state = recentRowState, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                LazyRow(
+                    state = recentRowState,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(FOCUS_ROOM + 4.dp)
+                ) {
                     items(recentlyAdded, key = { it.id }) { item ->
                         val focusKey = "recent:${item.id}"
                         MediaPosterCard(
                             item = item,
+                            modifier = Modifier.width(POSTER_WIDTH),
                             requestFocusOnAppear = restoreFocusKey == focusKey,
                             onFocusRestored = onFocusRestored,
                             onClick = { onSelectMedia(item.id, focusKey) }
@@ -959,6 +1116,7 @@ private fun LibraryErrorBanner(onRetry: () -> Unit) {
 @Composable
 private fun CatalogGridContent(
     items: List<MediaItemModel>,
+    title: String? = null,
     isLoading: Boolean,
     gridState: LazyGridState,
     restoreFocusKey: String?,
@@ -981,6 +1139,8 @@ private fun CatalogGridContent(
     }
 
     if (items.isEmpty()) {
+        Column(modifier = Modifier.fillMaxSize().padding(start = FOCUS_ROOM, top = FOCUS_ROOM)) {
+        if (title != null) CatalogTitle(title)
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (isLoading) {
                 CircularProgressIndicator()
@@ -992,18 +1152,32 @@ private fun CatalogGridContent(
                 )
             }
         }
+        }
         return
     }
 
     LazyVerticalGrid(
         state = gridState,
-        columns = GridCells.Adaptive(minSize = 180.dp),
+        // 6 columns of about 120 dp at 960 dp wide; more on boxes that report a larger screen
+        columns = GridCells.Adaptive(minSize = 116.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(
+            start = FOCUS_ROOM,
+            end = FOCUS_ROOM,
+            top = FOCUS_ROOM,
+            bottom = SAFE_BOTTOM
+        )
     ) {
+        if (title != null) {
+            item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
+                CatalogTitle(title)
+            }
+        }
         items(items, key = { it.id }) { item ->
             MediaPosterCard(
                 item = item,
+                modifier = Modifier.fillMaxWidth(),
                 requestFocusOnAppear = restoreFocusKey == item.id,
                 onFocusRestored = onFocusRestored,
                 onClick = { onSelectMedia(item.id) }
@@ -1017,6 +1191,15 @@ private fun CatalogGridContent(
             }
         }
     }
+}
+
+@Composable
+private fun CatalogTitle(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.headlineSmall,
+        fontWeight = FontWeight.ExtraBold
+    )
 }
 
 @Composable
@@ -1037,9 +1220,9 @@ private fun SearchTabContent(
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             placeholder = { Text(stringResource(R.string.search_hint)) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().padding(start = FOCUS_ROOM, end = FOCUS_ROOM, top = FOCUS_ROOM)
         )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(8.dp))
         when {
             query.isBlank() -> Unit
             isSearching && results.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1179,7 +1362,7 @@ private fun MediaDetailScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp, vertical = 18.dp)
+            .padding(start = 48.dp, end = SAFE_END, top = 24.dp, bottom = 24.dp)
     ) {
         // Pinned Top Section: Hero Poster, Metadata, Primary CTA & Back button
         Row(
@@ -1599,8 +1782,8 @@ private fun CastMemberTile(
     actor: CastMemberModel,
     compact: Boolean = false
 ) {
+    // Frame only, no growth: the cast row has no spare room around it
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "castScale")
     Surface(
         onClick = {},
         shape = RoundedCornerShape(10.dp),
@@ -1611,10 +1794,6 @@ private fun CastMemberTile(
         ),
         modifier = Modifier
             .width(if (compact) 92.dp else 114.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .onFocusChanged { focused = it.isFocused }
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1697,6 +1876,7 @@ private fun SettingsTabContent(
 
     LazyColumn(
         verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(start = FOCUS_ROOM, end = FOCUS_ROOM, top = FOCUS_ROOM, bottom = SAFE_BOTTOM),
         modifier = Modifier.fillMaxSize()
     ) {
         item {
@@ -2007,45 +2187,43 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
+/**
+ * Poster with its title underneath. Only the poster grows and gets the white frame when focused;
+ * the list around it must keep FOCUS_ROOM free (see FOCUS_SCALE).
+ */
 @Composable
 private fun MediaPosterCard(
     item: MediaItemModel,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     requestFocusOnAppear: Boolean = false,
     onFocusRestored: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "posterScale")
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = if (focused) Color(0xFF1E293B) else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = if (focused) 3.dp else 1.dp,
-            color = if (focused) Color.White else Color(0xFF283548)
-        ),
-        shadowElevation = if (focused) 12.dp else 0.dp,
-        modifier = Modifier
-            .width(180.dp)
-            .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .onFocusChanged { focused = it.isFocused }
-    ) {
-        val progress = item.progress
-        val fullyWatched = progress != null && (progress.isCompleted || progress.allEpisodesWatched)
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(250.dp)
-                    .background(Color(0xFF0F172A))
-            ) {
+    val scale by animateFloatAsState(if (focused) FOCUS_SCALE else 1f, label = "posterScale")
+    val progress = item.progress
+    val fullyWatched = progress != null && (progress.isCompleted || progress.allEpisodesWatched)
+    Column(modifier = modifier) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF1A212C),
+            border = if (focused) BorderStroke(FOCUS_FRAME, Color.White) else null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .onFocusChanged { focused = it.isFocused }
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
                 if (!item.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = rememberArtworkUrl(item.posterUrl, 180.dp),
+                        // Cards are about 120 dp wide in grids and rows alike: one cached size
+                        model = rememberArtworkUrl(item.posterUrl, POSTER_WIDTH),
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -2058,45 +2236,47 @@ private fun MediaPosterCard(
                         tint = Color(0xFF4ADE80),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .size(26.dp)
-                            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(13.dp))
+                            .padding(6.dp)
+                            .size(22.dp)
+                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(11.dp))
                     )
                 }
                 if (progress != null && progress.isInProgress) {
                     LinearProgressIndicator(
                         progress = { progress.fraction },
+                        color = Color(0xFF38BDF8),
+                        trackColor = Color.White.copy(alpha = 0.25f),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(4.dp)
+                            .height(3.dp)
                     )
                 }
             }
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = item.title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
-                )
-                val seriesPartlyWatched = item.type == "SERIES" && progress != null &&
-                    progress.watchedEpisodes > 0 && !progress.allEpisodesWatched
-                Text(
-                    text = if (seriesPartlyWatched && progress != null) {
-                        stringResource(R.string.label_episodes_watched, progress.watchedEpisodes, progress.totalEpisodes)
-                    } else {
-                        listOfNotNull(item.year?.toString(), mediaTypeLabel(item.type)).joinToString(" · ")
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (focused) Color(0xFFBAE6FD) else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
         }
+        // Clear of the poster's grown edge
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = item.title,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
+        )
+        val seriesPartlyWatched = item.type == "SERIES" && progress != null &&
+            progress.watchedEpisodes > 0 && !progress.allEpisodesWatched
+        Text(
+            text = if (seriesPartlyWatched && progress != null) {
+                stringResource(R.string.label_episodes_watched, progress.watchedEpisodes, progress.totalEpisodes)
+            } else {
+                listOfNotNull(item.year?.toString(), mediaTypeLabel(item.type)).joinToString(" · ")
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
@@ -2108,7 +2288,7 @@ private fun ContinueWatchingCard(
     onFocusRestored: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "cwScale")
+    val scale by animateFloatAsState(if (focused) FOCUS_SCALE else 1f, label = "cwScale")
     val progressFraction = if (cw.durationMs > 0) {
         (cw.positionMs.toFloat() / cw.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
@@ -2118,10 +2298,9 @@ private fun ContinueWatchingCard(
         shape = RoundedCornerShape(14.dp),
         color = if (focused) Color(0xFF1E293B) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
-            width = if (focused) 3.dp else 1.dp,
+            width = if (focused) FOCUS_FRAME else 1.dp,
             color = if (focused) Color.White else Color(0xFF283548)
         ),
-        shadowElevation = if (focused) 12.dp else 0.dp,
         modifier = Modifier
             .width(260.dp)
             .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
@@ -2233,16 +2412,12 @@ private fun FocusableTabButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    // Focus shows as colour and a white frame, without growing: buttons sit in rows and
+    // lists that would cut a grown edge off
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "tabScale")
     Surface(
         onClick = onClick,
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .onFocusChanged { focused = it.isFocused },
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
         shape = RoundedCornerShape(10.dp),
         color = when {
             focused && selected -> Color(0xFF0284C7) // Active tab currently focused
@@ -2261,8 +2436,7 @@ private fun FocusableTabButton(
                 selected -> Color(0xFF38BDF8)
                 else -> Color(0xFF334155)
             }
-        ),
-        shadowElevation = if (focused) 10.dp else 0.dp
+        )
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
@@ -2303,16 +2477,11 @@ private fun FocusableActionButton(
     containerColor: Color = Color(0xFF0284C7),
     content: @Composable RowScope.() -> Unit
 ) {
+    // No growth, like FocusableTabButton
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.03f else 1f, label = "actionScale")
     Button(
         onClick = onClick,
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .onFocusChanged { focused = it.isFocused },
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
         border = if (focused) BorderStroke(2.5.dp, Color.White) else null,
         colors = ButtonDefaults.buttonColors(
             containerColor = if (focused) {
