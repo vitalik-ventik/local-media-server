@@ -538,7 +538,62 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   };
 
   // ==================== Catalog (Movies, Series, Cartoons, Search) ====================
-  const enrichItemRow = (item: any, lang?: SupportedMetaLang, preloadedLoc?: { title?: string; overview?: string } | null) => {
+  /** Optional ?clientId= so catalog responses can carry that client's watch progress. */
+  const getRequestClientId = (req: Request): string | undefined => {
+    const raw = req.query.clientId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+
+  /**
+   * Watch progress of one item for one client: resume position for movies,
+   * watched/total episode counts for series. Null when no client is given.
+   */
+  const buildItemProgress = (item: any, clientId?: string) => {
+    if (!clientId) return null;
+    if (item.type === 'SERIES') {
+      const totals = db
+        .prepare(
+          `SELECT COUNT(DISTINCT e.id) AS total
+           FROM episodes e
+           JOIN media_files mf ON mf.episode_id = e.id AND mf.availability = 'AVAILABLE'
+           WHERE e.series_id = ?`,
+        )
+        .get(item.id) as { total: number } | undefined;
+      const watched = db
+        .prepare(
+          `SELECT COUNT(*) AS watched FROM playback_progress
+           WHERE client_device_id = ? AND media_item_id = ? AND episode_key != '' AND is_completed = 1`,
+        )
+        .get(clientId, item.id) as { watched: number } | undefined;
+      return {
+        positionMs: 0,
+        durationMs: 0,
+        isCompleted: false,
+        watchedEpisodes: watched?.watched || 0,
+        totalEpisodes: totals?.total || 0,
+      };
+    }
+    const row = db
+      .prepare(
+        `SELECT position_ms, duration_ms, is_completed FROM playback_progress
+         WHERE client_device_id = ? AND media_item_id = ? AND episode_key = ''`,
+      )
+      .get(clientId, item.id) as { position_ms: number; duration_ms: number; is_completed: number } | undefined;
+    return {
+      positionMs: row?.position_ms || 0,
+      durationMs: row?.duration_ms || 0,
+      isCompleted: row?.is_completed === 1,
+      watchedEpisodes: 0,
+      totalEpisodes: 0,
+    };
+  };
+
+  const enrichItemRow = (
+    item: any,
+    lang?: SupportedMetaLang,
+    preloadedLoc?: { title?: string; overview?: string } | null,
+    clientId?: string,
+  ) => {
     const fileStats = db
       .prepare(
         `SELECT COUNT(*) as file_count,
@@ -569,6 +624,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       fileCount: fileStats?.file_count || 0,
       availableFileCount: fileStats?.available_count || 0,
       optimizedFileCount: fileStats?.optimized_count || 0,
+      progress: buildItemProgress(item, clientId),
     };
   };
 
@@ -579,7 +635,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/catalog/series', (req, res) => {
@@ -589,7 +645,17 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
+  });
+
+  // Recently added items (newest first) for the TV home screen
+  router.get('/catalog/recent', (req, res) => {
+    const lang = getRequestLang(req);
+    const limit = Math.min(100, Number(req.query.limit) || 30);
+    const rows = db
+      .prepare(`SELECT * FROM media_items ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as any[];
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/catalog/cartoons', (req, res) => {
@@ -600,7 +666,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const rows = db
       .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/search', (req, res) => {
@@ -621,7 +687,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
          ORDER BY mi.title ASC LIMIT 50`,
       )
       .all(pattern, pattern, pattern, pattern, pattern) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   const attachFileDetails = (f: any) => {
@@ -656,7 +722,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         .all(item.id) as any[];
 
       res.json({
-        item: enrichItemRow(item, lang, loc || null),
+        item: enrichItemRow(item, lang, loc || null, getRequestClientId(req)),
         files: files.map(attachFileDetails),
         seasons,
         cast,
@@ -1334,23 +1400,20 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
 
   router.post('/playback/sessions/:sessionId/heartbeat', (req, res) => {
     const sessionId = paramStr(req.params.sessionId);
-    const { positionMs, state } = req.body || {};
+    const { state } = req.body || {};
     const session = db.prepare('SELECT * FROM playback_sessions WHERE id = ?').get(sessionId) as any;
     if (!session) throw new AppError('NOT_FOUND', 'Playback session not found.', 404);
 
     ffmpegManager.touchSession(sessionId);
+    // position_ms is the HLS start offset of the session: clients use it as their timeline base and the
+    // subtitle endpoint uses it to shift WebVTT cues, so a heartbeat must not overwrite it.
+    // The watch position itself is stored through PUT /progress.
     db.prepare(
       `UPDATE playback_sessions
-       SET position_ms = COALESCE(?, position_ms),
-           state = COALESCE(?, state),
+       SET state = COALESCE(?, state),
            last_activity_at = ?
        WHERE id = ?`,
-    ).run(
-      positionMs !== undefined ? Number(positionMs) : null,
-      state || null,
-      new Date().toISOString(),
-      sessionId,
-    );
+    ).run(state || null, new Date().toISOString(), sessionId);
     res.json({ ok: true });
   });
 

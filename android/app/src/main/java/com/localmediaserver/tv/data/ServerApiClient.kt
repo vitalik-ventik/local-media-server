@@ -18,6 +18,20 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
 
+/** Watch progress of an item for this client (present only when the request carried clientId). */
+data class ItemProgressModel(
+    val positionMs: Long,
+    val durationMs: Long,
+    val isCompleted: Boolean,
+    val watchedEpisodes: Int,
+    val totalEpisodes: Int
+) {
+    val isInProgress: Boolean get() = !isCompleted && positionMs > 0
+    val fraction: Float
+        get() = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val allEpisodesWatched: Boolean get() = totalEpisodes > 0 && watchedEpisodes >= totalEpisodes
+}
+
 data class MediaItemModel(
     val id: String,
     val type: String,
@@ -25,7 +39,8 @@ data class MediaItemModel(
     val overview: String,
     val year: Int?,
     val posterUrl: String?,
-    val isAnimation: Boolean
+    val isAnimation: Boolean,
+    val progress: ItemProgressModel? = null
 )
 
 data class CastMemberModel(
@@ -195,20 +210,37 @@ class ServerApiClient(private var baseUrl: String) {
         return res.getJSONObject("client").getString("id")
     }
 
-    private fun appendLang(path: String, lang: String?): String {
-        val clean = lang?.trim()
+    private fun appendQuery(path: String, name: String, value: String?): String {
+        val clean = value?.trim()
         if (clean.isNullOrEmpty()) return path
         val sep = if (path.contains('?')) '&' else '?'
-        return "$path${sep}lang=${Uri.encode(clean)}"
+        return "$path$sep$name=${Uri.encode(clean)}"
     }
 
-    suspend fun fetchCatalog(endpoint: String, lang: String? = null): List<MediaItemModel> {
-        val json = getJson(appendLang(endpoint, lang))
+    private fun appendLang(path: String, lang: String?): String = appendQuery(path, "lang", lang)
+
+    suspend fun fetchCatalog(endpoint: String, lang: String? = null, clientId: String? = null): List<MediaItemModel> {
+        val json = getJson(appendQuery(appendLang(endpoint, lang), "clientId", clientId))
         val arr = json.optJSONArray("items") ?: JSONArray()
         return (0 until arr.length()).map { i -> parseItem(arr.getJSONObject(i)) }
     }
 
+    /** The server pages catalog lists (at most 100 per request); load every page. */
+    suspend fun fetchFullCatalog(endpoint: String, lang: String?, clientId: String?): List<MediaItemModel> {
+        val pageSize = 100
+        val all = mutableListOf<MediaItemModel>()
+        var offset = 0
+        while (true) {
+            val page = fetchCatalog("$endpoint?limit=$pageSize&offset=$offset", lang, clientId)
+            all += page
+            if (page.size < pageSize) break
+            offset += pageSize
+        }
+        return all.distinctBy { it.id }
+    }
+
     private fun parseItem(o: JSONObject): MediaItemModel {
+        val p = o.optJSONObject("progress")
         return MediaItemModel(
             id = o.getString("id"),
             type = o.getString("type"),
@@ -216,7 +248,16 @@ class ServerApiClient(private var baseUrl: String) {
             overview = o.optString("overview", ""),
             year = if (o.isNull("year")) null else o.optInt("year"),
             posterUrl = absoluteUrl(if (o.isNull("posterUrl")) null else o.optString("posterUrl")),
-            isAnimation = o.optBoolean("is_animation", false)
+            isAnimation = o.optBoolean("is_animation", false),
+            progress = p?.let {
+                ItemProgressModel(
+                    positionMs = it.optLong("positionMs", 0L),
+                    durationMs = it.optLong("durationMs", 0L),
+                    isCompleted = it.optBoolean("isCompleted", false),
+                    watchedEpisodes = it.optInt("watchedEpisodes", 0),
+                    totalEpisodes = it.optInt("totalEpisodes", 0)
+                )
+            }
         )
     }
 
@@ -256,8 +297,12 @@ class ServerApiClient(private var baseUrl: String) {
         )
     }
 
-    suspend fun getMediaItemDetails(mediaItemId: String, lang: String? = null): MediaDetailsResponse {
-        val json = getJson(appendLang("/api/v1/media-items/$mediaItemId", lang))
+    suspend fun getMediaItemDetails(
+        mediaItemId: String,
+        lang: String? = null,
+        clientId: String? = null
+    ): MediaDetailsResponse {
+        val json = getJson(appendQuery(appendLang("/api/v1/media-items/$mediaItemId", lang), "clientId", clientId))
         val item = parseItem(json.getJSONObject("item"))
         val fArr = json.optJSONArray("files") ?: JSONArray()
         val files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) }
@@ -410,6 +455,18 @@ class ServerApiClient(private var baseUrl: String) {
             put("watched", watched)
         }
         sendJson("POST", "/api/v1/progress/mark-watched", payload)
+    }
+
+    /** Keeps the server-side session (and its ffmpeg process) alive, also while paused. */
+    suspend fun heartbeat(sessionId: String, positionMs: Long, state: String) {
+        sendJson(
+            "POST",
+            "/api/v1/playback/sessions/$sessionId/heartbeat",
+            JSONObject().apply {
+                put("positionMs", positionMs)
+                put("state", state)
+            }
+        )
     }
 
     suspend fun closeSession(sessionId: String) = withContext(Dispatchers.IO) {

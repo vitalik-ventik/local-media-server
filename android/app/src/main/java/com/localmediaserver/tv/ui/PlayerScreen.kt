@@ -44,11 +44,15 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -75,6 +79,28 @@ import java.util.Locale
 
 private const val SEEK_STEP_MS = 10_000L
 private const val OSD_HIDE_TIMEOUT_MS = 5_000L
+private const val SEEK_COMMIT_IDLE_MS = 700L
+private const val HEARTBEAT_INTERVAL_MS = 15_000L
+private const val UP_NEXT_COUNTDOWN_SEC = 10
+
+/** Seek step grows while a seek key is held: 10 s, then 30 s, then 60 s per repeat. */
+private fun seekStepForRepeat(repeatCount: Int): Long = when {
+    repeatCount < 8 -> SEEK_STEP_MS
+    repeatCount < 24 -> 30_000L
+    else -> 60_000L
+}
+
+private fun isHoldSeekKey(code: Int): Boolean = when (code) {
+    KeyEvent.KEYCODE_DPAD_LEFT,
+    KeyEvent.KEYCODE_DPAD_RIGHT,
+    KeyEvent.KEYCODE_MEDIA_REWIND,
+    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+    KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD,
+    KeyEvent.KEYCODE_MEDIA_STEP_FORWARD,
+    KeyEvent.KEYCODE_J,
+    KeyEvent.KEYCODE_L -> true
+    else -> false
+}
 
 private data class PopupOption(
     val id: String,
@@ -96,6 +122,8 @@ fun PlayerScreen(
     initialPositionMs: Long,
     hasNextEpisode: Boolean = false,
     onNextEpisode: (() -> Unit)? = null,
+    /** Label of the episode that follows (e.g. "S1E3 Title"), or null at the end of the series. */
+    peekNextEpisodeLabel: (suspend () -> String?)? = null,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -115,6 +143,14 @@ fun PlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPosMs by remember { mutableLongStateOf(0L) }
     var closingOrAdvancing by remember { mutableStateOf(false) }
+    // Seek target accumulated while a seek key is held; applied once on release
+    var pendingSeekTargetMs by remember { mutableStateOf<Long?>(null) }
+    var pendingSeekNonce by remember { mutableIntStateOf(0) }
+    // "Next episode in N s" overlay shown after an episode ends
+    var upNextActive by remember { mutableStateOf(false) }
+    var upNextChecking by remember { mutableStateOf(false) }
+    var upNextLabel by remember { mutableStateOf<String?>(null) }
+    var upNextSecondsLeft by remember { mutableIntStateOf(UP_NEXT_COUNTDOWN_SEC) }
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -124,6 +160,7 @@ fun PlayerScreen(
     val latestSession by rememberUpdatedState(session)
     val latestHasNextEpisode by rememberUpdatedState(hasNextEpisode)
     val latestOnNextEpisode by rememberUpdatedState(onNextEpisode)
+    val latestPeekNextEpisodeLabel by rememberUpdatedState(peekNextEpisodeLabel)
 
     val audioStreams = remember(mediaFile) {
         mediaFile.streams.filter { it.streamType.equals("AUDIO", ignoreCase = true) }
@@ -326,7 +363,7 @@ fun PlayerScreen(
                 val label = listOfNotNull(
                     sub.language?.uppercase(),
                     sub.title ?: sub.codec.uppercase()
-                ).joinToString(" · ").ifBlank { "Track ${sub.streamIndex}" }
+                ).joinToString(" · ").ifBlank { context.getString(R.string.player_track_n, sub.streamIndex) }
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
                     .setId(ref)
                     .setMimeType(MimeTypes.TEXT_VTT)
@@ -412,12 +449,15 @@ fun PlayerScreen(
         }
     }
 
-    fun seekBy(deltaMs: Long) {
-        val curSession = session
-        val maxDur = durationMs.takeIf { it > 0 }
+    fun maxSeekPositionMs(): Long =
+        durationMs.takeIf { it > 0 }
             ?: exoPlayer.duration.takeIf { it > 0 }
             ?: Long.MAX_VALUE
-        val target = (currentPosMs + deltaMs).coerceIn(0L, maxDur)
+
+    /** Seeks to an absolute position; outside the ready HLS window this restarts the transcode there. */
+    fun seekTo(targetMs: Long) {
+        val curSession = session
+        val target = targetMs.coerceIn(0L, maxSeekPositionMs())
 
         if (curSession?.protocol == "HLS") {
             val hlsBase = curSession.positionMs
@@ -441,6 +481,26 @@ fun PlayerScreen(
             currentPosMs = target
             bumpOverlayTimer()
         }
+    }
+
+    fun seekBy(deltaMs: Long) = seekTo(currentPosMs + deltaMs)
+
+    /**
+     * Held seek keys only move the on-screen target (step grows the longer the key is held);
+     * the actual seek happens once, on key release or after a short idle pause. This avoids
+     * one server request per key repeat when the HLS stream has to be restarted.
+     */
+    fun queueSeek(direction: Int, repeatCount: Int) {
+        val base = pendingSeekTargetMs ?: currentPosMs
+        pendingSeekTargetMs = (base + direction * seekStepForRepeat(repeatCount)).coerceIn(0L, maxSeekPositionMs())
+        pendingSeekNonce++
+        bumpOverlayTimer()
+    }
+
+    fun commitPendingSeek() {
+        val target = pendingSeekTargetMs ?: return
+        pendingSeekTargetMs = null
+        seekTo(target)
     }
 
     fun togglePlayPause() {
@@ -483,6 +543,61 @@ fun PlayerScreen(
         }
     }
 
+    fun startNextEpisodeNow() {
+        upNextActive = false
+        closeWithSave(forceCompleted = true, afterSave = latestOnNextEpisode)
+    }
+
+    fun cancelUpNext() {
+        upNextActive = false
+        closeWithSave(forceCompleted = true)
+    }
+
+    /**
+     * Episode finished: mark it watched, ask which episode follows and show the countdown only
+     * if there is one (otherwise go back, e.g. after the series finale).
+     */
+    fun onEpisodeEnded() {
+        val peek = latestPeekNextEpisodeLabel
+        if (!latestHasNextEpisode || latestOnNextEpisode == null || peek == null) {
+            closeWithSave(forceCompleted = true)
+            return
+        }
+        upNextChecking = true
+        scope.launch {
+            runCatching { api.markWatched(clientId, mediaItemId, episodeId, true) }
+            val label = runCatching { peek() }.getOrNull()
+            upNextChecking = false
+            if (closingOrAdvancing) return@launch
+            if (label != null) {
+                activePanel = null
+                upNextLabel = label
+                upNextActive = true
+            } else {
+                closeWithSave(forceCompleted = true)
+            }
+        }
+    }
+
+    // Countdown after an episode ended; plays the next one unless cancelled
+    LaunchedEffect(upNextActive) {
+        if (!upNextActive) return@LaunchedEffect
+        upNextSecondsLeft = UP_NEXT_COUNTDOWN_SEC
+        while (upNextSecondsLeft > 0) {
+            delay(1_000)
+            upNextSecondsLeft--
+        }
+        if (upNextActive) startNextEpisodeNow()
+    }
+
+    // Apply a held/queued seek once the key has been idle for a moment (in case the key-up was missed)
+    LaunchedEffect(pendingSeekNonce) {
+        if (pendingSeekTargetMs != null) {
+            delay(SEEK_COMMIT_IDLE_MS)
+            commitPendingSeek()
+        }
+    }
+
     LaunchedEffect(mediaFile.id) {
         isSwitching = true
         hasError = false
@@ -516,8 +631,8 @@ fun PlayerScreen(
     }
 
     // Manage focus deterministically when OSD or popups open/close
-    LaunchedEffect(showOverlay, hasError, activePanel) {
-        if (!hasError) {
+    LaunchedEffect(showOverlay, hasError, activePanel, upNextActive) {
+        if (!hasError && !upNextActive) {
             when {
                 activePanel != null -> {
                     delay(40)
@@ -550,9 +665,10 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED && latestSession != null && !hasError && !closingOrAdvancing) {
-                    val nextCb = if (latestHasNextEpisode) latestOnNextEpisode else null
-                    closeWithSave(forceCompleted = true, afterSave = nextCb)
+                if (playbackState == Player.STATE_ENDED && latestSession != null && !hasError &&
+                    !closingOrAdvancing && !upNextActive && !upNextChecking
+                ) {
+                    onEpisodeEnded()
                 }
             }
 
@@ -589,6 +705,7 @@ fun PlayerScreen(
     // Smooth timeline tracker updates + periodic server progress sync
     LaunchedEffect(exoPlayer, session) {
         var lastServerSyncAt = 0L
+        var lastHeartbeatAt = System.currentTimeMillis()
         while (true) {
             delay(500)
             val curSession = session
@@ -602,15 +719,60 @@ fun PlayerScreen(
                 durationMs = dur
             }
             val now = System.currentTimeMillis()
+            // Network calls run in their own coroutines so a slow server never freezes the timeline
             if (exoPlayer.isPlaying && rawPos > 0 && now - lastServerSyncAt >= 10_000L) {
                 lastServerSyncAt = now
                 val syncPos = baseOffset + rawPos
                 val syncDur = durationMs.coerceAtLeast(dur).coerceAtLeast(1L)
-                runCatching {
-                    api.saveProgress(clientId, mediaItemId, episodeId, syncPos, syncDur)
+                launch {
+                    runCatching {
+                        api.saveProgress(clientId, mediaItemId, episodeId, syncPos, syncDur)
+                    }
+                }
+            }
+            // Heartbeat also while paused, so the server does not stop an idle transcode under us
+            if (curSession != null && now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+                lastHeartbeatAt = now
+                val hbPos = baseOffset + rawPos.coerceAtLeast(0L)
+                val hbState = if (exoPlayer.isPlaying) "PLAYING" else "PAUSED"
+                launch {
+                    runCatching { api.heartbeat(curSession.sessionId, hbPos, hbState) }
                 }
             }
         }
+    }
+
+    // Keep the TV from starting its screensaver while video is playing or about to continue
+    val hostView = LocalView.current
+    val keepAwake = isPlaying || isSwitching || upNextActive || upNextChecking
+    DisposableEffect(hostView, keepAwake) {
+        hostView.keepScreenOn = keepAwake
+        onDispose { hostView.keepScreenOn = false }
+    }
+
+    // Pause (and save the position) when the app goes to the background, e.g. the Home button
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event != Lifecycle.Event.ON_STOP || closingOrAdvancing) return@LifecycleEventObserver
+            if (upNextActive) {
+                cancelUpNext()
+                return@LifecycleEventObserver
+            }
+            pendingSeekTargetMs = null
+            runCatching { exoPlayer.pause() }
+            val curSession = latestSession ?: return@LifecycleEventObserver
+            val baseOffset = if (curSession.protocol == "HLS") curSession.positionMs else 0L
+            val pos = baseOffset + exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = durationMs.coerceAtLeast(exoPlayer.duration.coerceAtLeast(0L)).coerceAtLeast(1L)
+            if (pos > 0) {
+                scope.launch {
+                    runCatching { api.saveProgress(clientId, mediaItemId, episodeId, pos, dur) }
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
     fun handleGlobalKeyEvent(event: KeyEvent): Boolean {
@@ -621,6 +783,30 @@ fun PlayerScreen(
         val isDown = action == KeyEvent.ACTION_DOWN
         val isFirstDown = isDown && event.repeatCount == 0
         val code = event.keyCode
+
+        // Releasing a held seek key applies the accumulated target once
+        if (!isDown && isHoldSeekKey(code) && pendingSeekTargetMs != null) {
+            commitPendingSeek()
+            return true
+        }
+
+        // While "Next episode in N s" is shown, D-pad moves between its buttons; Back is handled by BackHandler
+        if (upNextActive) {
+            return when (code) {
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    if (isFirstDown) cancelUpNext()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_NEXT,
+                KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    if (isFirstDown) startNextEpisodeNow()
+                    true
+                }
+                else -> false
+            }
+        }
 
         when (code) {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
@@ -705,7 +891,7 @@ fun PlayerScreen(
             KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD,
             KeyEvent.KEYCODE_J -> {
                 if (activePanel == null && !hasError) {
-                    if (isDown) seekBy(-SEEK_STEP_MS)
+                    if (isDown) queueSeek(-1, event.repeatCount)
                     return true
                 }
                 return false
@@ -714,7 +900,7 @@ fun PlayerScreen(
             KeyEvent.KEYCODE_MEDIA_STEP_FORWARD,
             KeyEvent.KEYCODE_L -> {
                 if (activePanel == null && !hasError) {
-                    if (isDown) seekBy(SEEK_STEP_MS)
+                    if (isDown) queueSeek(1, event.repeatCount)
                     return true
                 }
                 return false
@@ -776,14 +962,14 @@ fun PlayerScreen(
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     if (isDown) {
                         focusedRow = 1
-                        seekBy(-SEEK_STEP_MS)
+                        queueSeek(-1, event.repeatCount)
                     }
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (isDown) {
                         focusedRow = 1
-                        seekBy(SEEK_STEP_MS)
+                        queueSeek(1, event.repeatCount)
                     }
                     return true
                 }
@@ -806,6 +992,7 @@ fun PlayerScreen(
 
     BackHandler {
         when {
+            upNextActive -> cancelUpNext()
             activePanel != null -> {
                 activePanel = null
                 bumpOverlayTimer()
@@ -838,7 +1025,7 @@ fun PlayerScreen(
                 }
                 val code = keyEvent.nativeKeyEvent.keyCode
 
-                if (hasError) return@onPreviewKeyEvent false
+                if (hasError || upNextActive) return@onPreviewKeyEvent false
 
                 if (activePanel != null) {
                     // Prevent accidental seek with Left/Right while popup list is open
@@ -859,11 +1046,11 @@ fun PlayerScreen(
                 when (focusedRow) {
                     1 -> when (code) {
                         KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            seekBy(-SEEK_STEP_MS)
+                            queueSeek(-1, keyEvent.nativeKeyEvent.repeatCount)
                             true
                         }
                         KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            seekBy(SEEK_STEP_MS)
+                            queueSeek(1, keyEvent.nativeKeyEvent.repeatCount)
                             true
                         }
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -1003,7 +1190,7 @@ fun PlayerScreen(
 
         // Top & Bottom TV Remote OSD (auto-hides on Play after timeout; stays visible when Paused)
         AnimatedVisibility(
-            visible = showOverlay && !hasError,
+            visible = showOverlay && !hasError && !upNextActive,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1047,7 +1234,7 @@ fun PlayerScreen(
                     }
                     session?.let { s ->
                         Text(
-                            text = s.selectedMode,
+                            text = playbackModeLabel(s.selectedMode),
                             color = Color(0xFF38BDF8),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
@@ -1064,7 +1251,7 @@ fun PlayerScreen(
                         .padding(20.dp)
                 ) {
                     // ROW 1: Play/Pause + Timeline Tracker Slider + Time Labels
-                    val displayPos = if (isScrubbing) scrubPosMs else currentPosMs
+                    val displayPos = pendingSeekTargetMs ?: if (isScrubbing) scrubPosMs else currentPosMs
                     val safeDur = durationMs.coerceAtLeast(1L)
                     val progressFraction = (displayPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
 
@@ -1115,7 +1302,7 @@ fun PlayerScreen(
                             onValueChangeFinished = {
                                 val target = scrubPosMs
                                 isScrubbing = false
-                                seekBy(target - currentPosMs)
+                                seekTo(target)
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -1212,6 +1399,16 @@ fun PlayerScreen(
             }
         }
 
+        // "Next episode in N s" card after an episode ends
+        if (upNextActive && !hasError) {
+            UpNextOverlay(
+                secondsLeft = upNextSecondsLeft,
+                nextLabel = upNextLabel,
+                onPlayNow = { startNextEpisodeNow() },
+                onCancel = { cancelUpNext() }
+            )
+        }
+
         // Centered Modal Popup List for Playback Mode, Audio Track, or Subtitles
         if (activePanel != null && !hasError) {
             val sidecarBadgeText = stringResource(R.string.player_sidecar_badge)
@@ -1248,7 +1445,7 @@ fun PlayerScreen(
                 }
                 "AUDIO" -> {
                     audioStreams.map { stream ->
-                        val label = formatAudioTrackLabel(stream)
+                        val label = formatAudioTrackLabel(stream, context.getString(R.string.player_audio_n, stream.streamIndex))
                         PopupOption(
                             id = "audio:${stream.streamIndex}",
                             label = label,
@@ -1300,7 +1497,7 @@ fun PlayerScreen(
                         val label = listOfNotNull(
                             sub.language?.uppercase(),
                             sub.title ?: sub.codec.uppercase()
-                        ).joinToString(" · ").ifBlank { "Track ${sub.streamIndex}" }
+                        ).joinToString(" · ").ifBlank { context.getString(R.string.player_track_n, sub.streamIndex) }
                         val badge = when {
                             sub.isBitmapSubtitle -> bitmapBadgeText
                             sub.isSdh -> "SDH"
@@ -1457,12 +1654,86 @@ private fun exactTitlePattern(title: String?): String? {
     return "^\\s*$escaped\\s*$"
 }
 
-private fun formatAudioTrackLabel(stream: MediaStreamModel): String {
+@Composable
+private fun playbackModeLabel(mode: String): String = when (mode) {
+    "AUTO" -> stringResource(R.string.mode_auto)
+    "DIRECT_PLAY" -> stringResource(R.string.mode_direct_play)
+    "DIRECT_STREAM" -> stringResource(R.string.mode_direct_stream)
+    "TRANSCODE" -> stringResource(R.string.mode_transcode)
+    else -> mode
+}
+
+@Composable
+private fun UpNextOverlay(
+    secondsLeft: Int,
+    nextLabel: String?,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val playNowFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(40)
+        runCatching { playNowFocusRequester.requestFocus() }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .padding(48.dp),
+        contentAlignment = Alignment.BottomEnd
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0F172A),
+            border = BorderStroke(1.dp, Color(0xFF334155)),
+            shadowElevation = 24.dp
+        ) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                Text(
+                    text = stringResource(R.string.up_next_countdown, secondsLeft),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                if (!nextLabel.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = nextLabel,
+                        color = Color(0xFF94A3B8),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 520.dp)
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvConfigButton(
+                        modifier = Modifier.focusRequester(playNowFocusRequester),
+                        onFocused = {},
+                        onClick = onPlayNow
+                    ) {
+                        Icon(Icons.Default.SkipNext, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.btn_play_now))
+                    }
+                    TvConfigButton(onFocused = {}, onClick = onCancel) {
+                        Icon(Icons.Default.Close, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.btn_cancel))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatAudioTrackLabel(stream: MediaStreamModel, fallback: String): String {
     return listOfNotNull(
         stream.language?.uppercase(),
         stream.codec.uppercase().takeIf { it.isNotBlank() },
         stream.title
-    ).joinToString(" · ").ifBlank { "Audio #${stream.streamIndex}" }
+    ).joinToString(" · ").ifBlank { fallback }
 }
 
 @Composable

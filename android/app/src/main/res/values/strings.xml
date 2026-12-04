@@ -83,4 +83,30 @@
     <string name="update_no_apk_asset">Release found, but no APK file is attached yet.</string>
     <string name="update_error">Update check failed: %1$s</string>
     <string name="update_open_settings">Update Available (Settings)</string>
+    <!-- Media types & progress -->
+    <string name="type_movie">Movie</string>
+    <string name="type_series">Series</string>
+    <string name="label_episodes_watched">%1$d of %2$d watched</string>
+    <string name="btn_resume_from">Resume from %1$s</string>
+    <string name="btn_start_over">Start Over</string>
+    <string name="section_recently_added">Recently Added</string>
+    <string name="search_no_results">Nothing found for “%1$s”.</string>
+    <string name="search_searching">Searching…</string>
+
+    <!-- Connection & loading -->
+    <string name="loading_connecting">Connecting to %1$s…</string>
+    <string name="server_connecting">Connecting…</string>
+    <string name="server_discover_none">No servers found on this network. Enter the address manually.</string>
+    <string name="server_connect_ok">Connected to %1$s</string>
+    <string name="library_load_error">Could not load part of the library from the server.</string>
+    <string name="btn_retry">Retry</string>
+
+    <!-- Player extras -->
+    <string name="up_next_countdown">Next episode in %1$d s</string>
+    <string name="btn_play_now">Play Now</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="player_track_n">Track %1$d</string>
+    <string name="player_audio_n">Audio #%1$d</string>
+    <string name="update_download_failed">Download failed</string>
+    <string name="update_install_failed">Could not start the installer</string>
 </resources>
