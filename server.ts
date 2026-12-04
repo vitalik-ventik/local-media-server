@@ -8,6 +8,8 @@ import { TmdbProvider } from './server/modules/metadata/tmdbProvider.ts';
 import { FfmpegManager } from './server/modules/transcoding/ffmpegManager.ts';
 import { JobManager } from './server/modules/jobs/jobManager.ts';
 import { createApiRouter } from './server/routes/api.ts';
+import { ArtworkResizer } from './server/modules/artwork/artworkResizer.ts';
+import { ArtworkMaintenance } from './server/modules/artwork/artworkMaintenance.ts';
 import { AppError } from './server/types.ts';
 
 async function bootstrap() {
@@ -41,6 +43,20 @@ async function bootstrap() {
     tmdbProvider,
   );
 
+  const resizedArtworkDir = path.join(paths.cacheDir, 'artwork', 'resized');
+  const artworkResizer = new ArtworkResizer(() => configManager.getConfig().ffmpegPath, resizedArtworkDir);
+  const artworkMaintenance = new ArtworkMaintenance(
+    dbManager.db,
+    artworkResizer,
+    [paths.postersDir, paths.backdropsDir, path.join(path.dirname(paths.postersDir), 'profiles')],
+    resizedArtworkDir,
+  );
+  artworkMaintenance.start();
+  // New artwork arrives with scans and metadata refreshes: make its TV-sized copies then
+  jobManager.onJobFinished((jobType) => {
+    if (jobType === 'SCAN' || jobType === 'METADATA') artworkMaintenance.schedulePrewarm();
+  });
+
   const app = express();
   app.use(cors());
   app.use(express.json({ limit: '2mb' }));
@@ -53,6 +69,7 @@ async function bootstrap() {
       jobManager,
       ffmpegManager,
       tmdbProvider,
+      artworkResizer,
     }),
   );
 
@@ -106,6 +123,7 @@ async function bootstrap() {
 
   const shutdown = (signal: string) => {
     logger.info('server', 'SERVER_SHUTDOWN', `Received ${signal}, cleaning up FFmpeg and jobs`);
+    artworkMaintenance.stop();
     jobManager.stopAll();
     ffmpegManager.stopAll();
     server.close(() => {

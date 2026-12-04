@@ -40,7 +40,13 @@ data class MediaItemModel(
     val year: Int?,
     val posterUrl: String?,
     val isAnimation: Boolean,
+    val backdropUrl: String? = null,
     val progress: ItemProgressModel? = null
+)
+
+data class CatalogPage(
+    val items: List<MediaItemModel>,
+    val hasMore: Boolean
 )
 
 data class CastMemberModel(
@@ -117,6 +123,7 @@ data class ContinueWatchingItemModel(
     val type: String,
     val year: Int?,
     val posterUrl: String?,
+    val backdropUrl: String? = null,
     val positionMs: Long,
     val durationMs: Long,
     val seasonNumber: Int?,
@@ -226,17 +233,32 @@ class ServerApiClient(private var baseUrl: String) {
     }
 
     /** The server pages catalog lists (at most 100 per request); load every page. */
-    suspend fun fetchFullCatalog(endpoint: String, lang: String?, clientId: String?): List<MediaItemModel> {
-        val pageSize = 100
+    /**
+     * Loads items [offset, offset + count) of a paged catalog in requests of at most 100
+     * (the server's cap). `hasMore` is false once the server returned a short page.
+     */
+    suspend fun fetchCatalogRange(
+        endpoint: String,
+        offset: Int,
+        count: Int,
+        lang: String?,
+        clientId: String?
+    ): CatalogPage {
+        val maxPage = 100
         val all = mutableListOf<MediaItemModel>()
-        var offset = 0
-        while (true) {
-            val page = fetchCatalog("$endpoint?limit=$pageSize&offset=$offset", lang, clientId)
+        var next = offset
+        var hasMore = true
+        while (all.size < count) {
+            val want = minOf(maxPage, count - all.size)
+            val page = fetchCatalog("$endpoint?limit=$want&offset=$next", lang, clientId)
             all += page
-            if (page.size < pageSize) break
-            offset += pageSize
+            next += page.size
+            if (page.size < want) {
+                hasMore = false
+                break
+            }
         }
-        return all.distinctBy { it.id }
+        return CatalogPage(all, hasMore)
     }
 
     private fun parseItem(o: JSONObject): MediaItemModel {
@@ -249,6 +271,7 @@ class ServerApiClient(private var baseUrl: String) {
             year = if (o.isNull("year")) null else o.optInt("year"),
             posterUrl = absoluteUrl(if (o.isNull("posterUrl")) null else o.optString("posterUrl")),
             isAnimation = o.optBoolean("is_animation", false),
+            backdropUrl = absoluteUrl(if (o.isNull("backdropUrl")) null else o.optString("backdropUrl")),
             progress = p?.let {
                 ItemProgressModel(
                     positionMs = it.optLong("positionMs", 0L),
@@ -358,6 +381,7 @@ class ServerApiClient(private var baseUrl: String) {
                 type = r.getString("type"),
                 year = if (r.isNull("year")) null else r.optInt("year"),
                 posterUrl = absoluteUrl(if (r.isNull("posterUrl")) null else r.optString("posterUrl")),
+                backdropUrl = absoluteUrl(if (r.isNull("backdropUrl")) null else r.optString("backdropUrl")),
                 positionMs = r.optLong("position_ms", 0L),
                 durationMs = r.optLong("duration_ms", 0L),
                 seasonNumber = if (r.isNull("season_number")) null else r.optInt("season_number"),

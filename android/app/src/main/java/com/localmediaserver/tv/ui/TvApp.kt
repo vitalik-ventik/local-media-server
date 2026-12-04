@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -45,10 +46,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.localmediaserver.tv.BuildConfig
@@ -63,6 +66,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -134,9 +139,11 @@ fun TvApp(
         // Library state
         var continueWatching by remember { mutableStateOf<List<ContinueWatchingItemModel>>(emptyList()) }
         var recentlyAdded by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
-        var movies by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
-        var series by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
-        var cartoons by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
+        // Grids load page by page as the user scrolls, not the whole library at startup
+        val movies = remember { PagedCatalog("/api/v1/catalog/movies") }
+        val series = remember { PagedCatalog("/api/v1/catalog/series") }
+        val cartoons = remember { PagedCatalog("/api/v1/catalog/cartoons") }
+        val pagedCatalogs = remember { listOf(movies, series, cartoons) }
         var libraryLoading by remember { mutableStateOf(false) }
         var libraryError by remember { mutableStateOf(false) }
         var searchQuery by remember { mutableStateOf("") }
@@ -174,24 +181,28 @@ fun TvApp(
             scope.launch {
                 libraryLoading = true
                 // Lists load in parallel; one failing list no longer blocks the others
+                // A refresh replaces what is loaded; a page load still in flight must not append to it
+                pagedCatalogs.forEach { it.generation++ }
                 val results = coroutineScope {
-                    val moviesReq = async { runCatching { client.fetchFullCatalog("/api/v1/catalog/movies", lang, clientId) } }
-                    val seriesReq = async { runCatching { client.fetchFullCatalog("/api/v1/catalog/series", lang, clientId) } }
-                    val cartoonsReq = async { runCatching { client.fetchFullCatalog("/api/v1/catalog/cartoons", lang, clientId) } }
+                    // Reload as many items as are already shown, so progress updates keep the grid's scroll position
+                    val catalogReqs = pagedCatalogs.map { cat ->
+                        val count = maxOf(CATALOG_PAGE_SIZE, cat.items.size)
+                        async { runCatching { client.fetchCatalogRange(cat.endpoint, 0, count, lang, clientId) } }
+                    }
                     val recentReq = async { runCatching { client.fetchCatalog("/api/v1/catalog/recent?limit=30", lang, clientId) } }
                     val cwReq = async {
                         if (clientId.isNullOrBlank()) Result.success(emptyList<ContinueWatchingItemModel>())
                         else runCatching { client.getContinueWatching(clientId, lang) }
                     }
-                    listOf(moviesReq, seriesReq, cartoonsReq, recentReq).awaitAll() to cwReq.await()
+                    Triple(catalogReqs.awaitAll(), recentReq.await(), cwReq.await())
                 }
-                val (lists, cw) = results
-                lists[0].onSuccess { movies = it }
-                lists[1].onSuccess { series = it }
-                lists[2].onSuccess { cartoons = it }
-                lists[3].onSuccess { recentlyAdded = it }
+                val (pages, recent, cw) = results
+                pages.forEachIndexed { i, page ->
+                    page.onSuccess { pagedCatalogs[i].replaceWith(it) }
+                }
+                recent.onSuccess { recentlyAdded = it }
                 cw.onSuccess { continueWatching = it }
-                libraryError = lists.any { it.isFailure } || cw.isFailure
+                libraryError = pages.any { it.isFailure } || recent.isFailure || cw.isFailure
                 libraryLoading = false
             }
         }
@@ -219,6 +230,22 @@ fun TvApp(
             }
             isConnecting = false
             return ok
+        }
+
+        fun loadMore(cat: PagedCatalog) {
+            if (cat.loadingMore || !cat.hasMore || libraryLoading) return
+            val generation = cat.generation
+            val client = apiClient
+            cat.loadingMore = true
+            scope.launch {
+                val page = runCatching {
+                    client.fetchCatalogRange(cat.endpoint, cat.items.size, CATALOG_PAGE_SIZE, currentLocale, registeredClientId)
+                }.getOrNull()
+                if (page != null && generation == cat.generation) cat.append(page)
+                // After a failed page, wait before the grid may ask again, so an offline server is not hammered
+                if (page == null) delay(LOAD_MORE_RETRY_MS)
+                cat.loadingMore = false
+            }
         }
 
         fun openMedia(itemId: String, focusKey: String) {
@@ -428,24 +455,30 @@ fun TvApp(
                             onRefresh = { refreshLibraryData(apiClient, registeredClientId) }
                         )
                         TvTab.MOVIES -> CatalogGridContent(
-                            items = movies,
+                            items = movies.items,
                             isLoading = libraryLoading,
+                            isLoadingMore = movies.loadingMore,
+                            onLoadMore = { loadMore(movies) },
                             gridState = moviesGridState,
                             restoreFocusKey = restoreFocusKey,
                             onFocusRestored = onFocusRestored,
                             onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.SERIES -> CatalogGridContent(
-                            items = series,
+                            items = series.items,
                             isLoading = libraryLoading,
+                            isLoadingMore = series.loadingMore,
+                            onLoadMore = { loadMore(series) },
                             gridState = seriesGridState,
                             restoreFocusKey = restoreFocusKey,
                             onFocusRestored = onFocusRestored,
                             onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.CARTOONS -> CatalogGridContent(
-                            items = cartoons,
+                            items = cartoons.items,
                             isLoading = libraryLoading,
+                            isLoadingMore = cartoons.loadingMore,
+                            onLoadMore = { loadMore(cartoons) },
                             gridState = cartoonsGridState,
                             restoreFocusKey = restoreFocusKey,
                             onFocusRestored = onFocusRestored,
@@ -549,6 +582,29 @@ fun TvApp(
 }
 
 private const val SEARCH_DEBOUNCE_MS = 350L
+private const val CATALOG_PAGE_SIZE = 60
+/** Start loading the next page when focus gets within this many items of the end. */
+private const val LOAD_MORE_THRESHOLD = 12
+private const val LOAD_MORE_RETRY_MS = 3000L
+
+/** One catalog grid's loaded items; more pages are appended as the user scrolls. */
+private class PagedCatalog(val endpoint: String) {
+    var items by mutableStateOf<List<MediaItemModel>>(emptyList())
+    var hasMore by mutableStateOf(true)
+    var loadingMore by mutableStateOf(false)
+    /** Bumped by every full refresh; a page loaded for an older generation is dropped. */
+    var generation = 0
+
+    fun replaceWith(page: CatalogPage) {
+        items = page.items.distinctBy { it.id }
+        hasMore = page.hasMore
+    }
+
+    fun append(page: CatalogPage) {
+        items = (items + page.items).distinctBy { it.id }
+        hasMore = page.hasMore
+    }
+}
 private const val DEFAULT_SERVER_PORT = 3000
 
 /**
@@ -908,8 +964,22 @@ private fun CatalogGridContent(
     restoreFocusKey: String?,
     onFocusRestored: () -> Unit,
     onSelectMedia: (String) -> Unit,
-    emptyText: String? = null
+    emptyText: String? = null,
+    isLoadingMore: Boolean = false,
+    onLoadMore: (() -> Unit)? = null
 ) {
+    if (onLoadMore != null) {
+        val currentOnLoadMore by rememberUpdatedState(onLoadMore)
+        // Restarts when loading ends too, so a grid already scrolled to the end asks again
+        LaunchedEffect(gridState, items.size, isLoading, isLoadingMore) {
+            snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                .map { last -> items.isNotEmpty() && last >= items.size - LOAD_MORE_THRESHOLD }
+                .distinctUntilChanged()
+                .filter { it }
+                .collect { currentOnLoadMore() }
+        }
+    }
+
     if (items.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (isLoading) {
@@ -938,6 +1008,13 @@ private fun CatalogGridContent(
                 onFocusRestored = onFocusRestored,
                 onClick = { onSelectMedia(item.id) }
             )
+        }
+        if (isLoadingMore) {
+            item(key = "loading-more", span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                }
+            }
         }
     }
 }
@@ -1119,7 +1196,7 @@ private fun MediaDetailScreen(
             ) {
                 if (!currentItem.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = currentItem.posterUrl,
+                        model = rememberArtworkUrl(currentItem.posterUrl, if (isSeriesLayout) 112.dp else 170.dp),
                         contentDescription = currentItem.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1550,7 +1627,7 @@ private fun CastMemberTile(
             ) {
                 if (!actor.profileUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = actor.profileUrl,
+                        model = rememberArtworkUrl(actor.profileUrl, if (compact) 92.dp else 114.dp),
                         contentDescription = actor.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1968,7 +2045,7 @@ private fun MediaPosterCard(
             ) {
                 if (!item.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = item.posterUrl,
+                        model = rememberArtworkUrl(item.posterUrl, 180.dp),
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -2061,9 +2138,11 @@ private fun ContinueWatchingCard(
                     .height(146.dp)
                     .background(Color(0xFF0F172A))
             ) {
-                if (!cw.posterUrl.isNullOrBlank()) {
+                // A landscape backdrop fits this 16:9 card; a portrait poster is only the fallback
+                val cwImage = cw.backdropUrl ?: cw.posterUrl
+                if (!cwImage.isNullOrBlank()) {
                     AsyncImage(
-                        model = cw.posterUrl,
+                        model = rememberArtworkUrl(cwImage, 260.dp),
                         contentDescription = cw.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -2111,6 +2190,18 @@ private fun mediaTypeLabel(type: String): String = when (type) {
     "MOVIE" -> stringResource(R.string.type_movie)
     "SERIES" -> stringResource(R.string.type_series)
     else -> type
+}
+
+/** Asks the server for artwork no wider than the card shows it, so the box decodes fewer pixels. */
+@Composable
+private fun rememberArtworkUrl(url: String?, width: Dp): String? {
+    val widthPx = with(LocalDensity.current) { width.roundToPx() }
+    return remember(url, widthPx) { url?.let { withArtworkWidth(it, widthPx) } }
+}
+
+internal fun withArtworkWidth(url: String, widthPx: Int): String {
+    if (widthPx <= 0 || !url.contains("/api/v1/artwork/")) return url
+    return url + (if ('?' in url) "&" else "?") + "w=" + widthPx
 }
 
 private fun formatClockTime(ms: Long): String {

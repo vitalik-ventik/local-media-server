@@ -23,6 +23,7 @@ import { resolveTracksForMedia, type TrackPreferenceInput } from '../modules/tra
 import { normalizePathForCompare } from '../modules/scanner/filenameParser.ts';
 import { runFfprobe } from '../modules/media_analysis/ffprobe.ts';
 import { createSampleLibraryAndScan } from '../modules/sample/sampleGenerator.ts';
+import { ArtworkResizer, snapArtworkWidth } from '../modules/artwork/artworkResizer.ts';
 
 export interface ApiDependencies {
   configManager: ConfigManager;
@@ -30,6 +31,8 @@ export interface ApiDependencies {
   jobManager: JobManager;
   ffmpegManager: FfmpegManager;
   tmdbProvider: TmdbProvider;
+  /** Shared with background artwork maintenance; one is made here when not given (tests). */
+  artworkResizer?: ArtworkResizer;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -72,6 +75,12 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   const router = express.Router();
   const { configManager, dbManager, jobManager, ffmpegManager, tmdbProvider } = deps;
   const db = dbManager.db;
+  const artworkResizer =
+    deps.artworkResizer ??
+    new ArtworkResizer(
+      () => configManager.getConfig().ffmpegPath,
+      path.join(configManager.getPaths().cacheDir, 'artwork', 'resized'),
+    );
 
   // Optional Admin PIN guard when configured
   const requireAdmin = (req: Request, _res: Response, next: NextFunction) => {
@@ -633,7 +642,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -643,7 +652,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -664,7 +673,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     // APP-003: Cartoons aggregates animation content across libraries
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -763,16 +772,24 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   });
 
   // ==================== Artwork ====================
-  router.get('/artwork/:assetId', (req, res) => {
+  // ?w=<px> serves a cached downscaled copy (snapped to a fixed set of widths);
+  // without it, or when resizing fails, the original file is sent.
+  router.get('/artwork/:assetId', asyncHandler(async (req, res) => {
+    const assetId = paramStr(req.params.assetId);
     const asset = db
       .prepare('SELECT local_path FROM artwork_assets WHERE id = ?')
-      .get(paramStr(req.params.assetId)) as { local_path: string } | undefined;
+      .get(assetId) as { local_path: string } | undefined;
     if (!asset || !fs.existsSync(asset.local_path)) {
       throw new AppError('NOT_FOUND', 'Artwork asset not found.', 404);
     }
+    let filePath = path.resolve(asset.local_path);
+    const width = req.query.w !== undefined ? snapArtworkWidth(Number(req.query.w)) : null;
+    if (width !== null) {
+      filePath = (await artworkResizer.getResized(assetId, filePath, width)) ?? filePath;
+    }
     res.setHeader('Cache-Control', 'public, max-age=604800');
-    res.sendFile(path.resolve(asset.local_path));
-  });
+    res.sendFile(filePath);
+  }));
 
   // ==================== Admin Media & Metadata Management ====================
   router.get('/admin/media-files', (req, res) => {
