@@ -236,6 +236,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleRefreshMetadata = async (mode: 'missing' | 'all') => {
+    if (mode === 'all' && !window.confirm(t.libraries.refreshAllConfirm)) return;
+    try {
+      await apiFetch('/api/v1/admin/metadata/refresh', {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      });
+      flashStatus(t.messages.metadataRefreshStarted);
+      await loadAll();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to start metadata refresh.');
+    }
+  };
+
   const handleCancelJob = async (jobId: string) => {
     try {
       await apiFetch(`/api/v1/admin/jobs/${jobId}/cancel`, { method: 'POST' });
@@ -676,6 +690,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   >
                     <Sparkles className="h-4 w-4" />
                     <span>{busySample ? t.libraries.generating : t.libraries.generateSample}</span>
+                  </button>
+                  <button
+                    onClick={() => handleRefreshMetadata('missing')}
+                    disabled={!serverInfo?.tmdbConfigured}
+                    title={serverInfo?.tmdbConfigured ? t.libraries.fetchMissingHint : t.messages.tmdbMissing}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>{t.libraries.fetchMissingMetadata}</span>
+                  </button>
+                  <button
+                    onClick={() => handleRefreshMetadata('all')}
+                    disabled={!serverInfo?.tmdbConfigured}
+                    title={serverInfo?.tmdbConfigured ? t.libraries.refreshAllHint : t.messages.tmdbMissing}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>{t.libraries.refreshAllMetadata}</span>
                   </button>
                   <button
                     onClick={() => handleStartScan()}

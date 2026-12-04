@@ -324,7 +324,7 @@ fun TvApp(
                         {
                             scope.launch {
                                 val nextEp = runCatching {
-                                    apiClient.getNextEpisode(playbackReq.mediaItemId, clientIdForPlayback)
+                                    apiClient.getNextEpisode(playbackReq.mediaItemId, clientIdForPlayback, currentLocale)
                                 }.getOrNull()
                                 val nextFile = nextEp?.files?.firstOrNull { it.availability == "AVAILABLE" }
                                 if (nextEp != null && nextFile != null) {
@@ -347,7 +347,7 @@ fun TvApp(
                     } else null,
                     peekNextEpisodeLabel = if (playbackReq.episodeId != null) {
                         suspend {
-                            apiClient.getNextEpisode(playbackReq.mediaItemId, clientIdForPlayback)
+                            apiClient.getNextEpisode(playbackReq.mediaItemId, clientIdForPlayback, currentLocale)
                                 ?.takeIf { next ->
                                     next.id != playbackReq.episodeId &&
                                         next.files.any { it.availability == "AVAILABLE" }
@@ -1464,10 +1464,10 @@ private fun MediaDetailScreen(
 
     suspend fun reloadSeriesProgress(targetSeasonId: String?) {
         if (targetSeasonId != null) {
-            runCatching { api.getSeasonEpisodes(targetSeasonId, clientId) }
+            runCatching { api.getSeasonEpisodes(targetSeasonId, clientId, currentLocale) }
                 .onSuccess { episodes = it }
         }
-        runCatching { api.getNextEpisode(mediaItemId, clientId) }
+        runCatching { api.getNextEpisode(mediaItemId, clientId, currentLocale) }
             .onSuccess { nextEpisode = it }
     }
 
@@ -1480,12 +1480,12 @@ private fun MediaDetailScreen(
             var loadedEpisodes: List<EpisodeModel> = emptyList()
             var loadedNextEpisode: EpisodeModel? = null
             if (details.seasons.isNotEmpty()) {
-                loadedNextEpisode = api.getNextEpisode(mediaItemId, clientId)
+                loadedNextEpisode = api.getNextEpisode(mediaItemId, clientId, currentLocale)
                 val targetSeason = loadedNextEpisode?.let { next ->
                     details.seasons.firstOrNull { it.seasonNumber == next.seasonNumber }
                 } ?: details.seasons.first()
                 loadedSeasonId = targetSeason.id
-                loadedEpisodes = api.getSeasonEpisodes(loadedSeasonId, clientId)
+                loadedEpisodes = api.getSeasonEpisodes(loadedSeasonId, clientId, currentLocale)
             }
             item = details.item
             files = availFiles
@@ -1517,7 +1517,7 @@ private fun MediaDetailScreen(
             return@LaunchedEffect
         }
         runCatching {
-            episodes = api.getSeasonEpisodes(sId, clientId)
+            episodes = api.getSeasonEpisodes(sId, clientId, currentLocale)
         }
     }
 
@@ -1996,7 +1996,7 @@ private fun SeasonTabs(
 }
 
 /**
- * Episode tile: a 16:9 card with the episode number (there are no episode stills yet),
+ * Episode tile: a 16:9 card with the episode still (or its number when there is none),
  * progress along the bottom, and the title and length or time left underneath.
  */
 @Composable
@@ -2034,13 +2034,23 @@ private fun EpisodeCard(
                 }
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                Text(
-                    text = episode.episodeNumber.toString(),
-                    style = MaterialTheme.typography.displayMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = Color.White.copy(alpha = 0.10f),
-                    modifier = Modifier.align(Alignment.Center)
-                )
+                if (!episode.stillUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = rememberArtworkUrl(episode.stillUrl, EPISODE_WIDTH),
+                        contentDescription = episode.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    // No still on the server (yet): the episode number stands in for it
+                    Text(
+                        text = episode.episodeNumber.toString(),
+                        style = MaterialTheme.typography.displayMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White.copy(alpha = 0.10f),
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
                 Text(
                     text = "E${episode.episodeNumber}",
                     style = MaterialTheme.typography.labelSmall,

@@ -467,6 +467,11 @@ export interface AdminStrings {
     generateSample: string;
     generating: string;
     scanAll: string;
+    fetchMissingMetadata: string;
+    fetchMissingHint: string;
+    refreshAllMetadata: string;
+    refreshAllHint: string;
+    refreshAllConfirm: string;
     newLibName: string;
     newLibPlaceholder: string;
     description: string;
@@ -580,6 +585,7 @@ export interface AdminStrings {
     rootAdded: string;
     rootRemoved: string;
     scanStarted: string;
+    metadataRefreshStarted: string;
     cancelRequested: string;
     reprobeDone: string;
     optimizeQueued: string;
@@ -641,6 +647,11 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       generateSample: 'Generate Sample Library',
       generating: 'Generating...',
       scanAll: 'Scan All',
+      fetchMissingMetadata: 'Fetch missing metadata',
+      fetchMissingHint: 'Download what is not cached yet from TMDB: descriptions, cast, posters, backdrops, episode names and stills, for every language clients use.',
+      refreshAllMetadata: 'Refresh all metadata',
+      refreshAllHint: 'Ask TMDB again for every item and replace cached descriptions and artwork. Items you locked are kept.',
+      refreshAllConfirm: 'Refresh metadata for the whole library from TMDB? This can take a while for a large library.',
       newLibName: 'New Library Name',
       newLibPlaceholder: 'e.g. Family Movies',
       description: 'Description',
@@ -755,6 +766,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       rootAdded: 'Root folder added.',
       rootRemoved: 'Root folder association removed (files on disk untouched).',
       scanStarted: 'Library scan started.',
+      metadataRefreshStarted: 'Metadata refresh started.',
       cancelRequested: 'Cancellation requested.',
       reprobeDone: 'FFprobe re-analysis completed.',
       optimizeQueued: 'Pre-optimization job queued.',
@@ -814,6 +826,11 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       generateSample: 'Создать тестовую библиотеку',
       generating: 'Создание...',
       scanAll: 'Сканировать всё',
+      fetchMissingMetadata: 'Догрузить метаданные',
+      fetchMissingHint: 'Скачать с TMDB то, чего ещё нет в кеше: описания, актёров, постеры, фоны, названия и кадры серий — для всех языков клиентов.',
+      refreshAllMetadata: 'Обновить все метаданные',
+      refreshAllHint: 'Заново запросить TMDB для всех элементов и заменить описания и картинки в кеше. Заблокированные вручную не меняются.',
+      refreshAllConfirm: 'Обновить метаданные всей библиотеки из TMDB? Для большой библиотеки это займёт время.',
       newLibName: 'Название библиотеки',
       newLibPlaceholder: 'например, Семейные фильмы',
       description: 'Описание',
@@ -928,6 +945,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       rootAdded: 'Корневая папка добавлена.',
       rootRemoved: 'Папка отвязана (файлы на диске не затронуты).',
       scanStarted: 'Сканирование библиотеки запущено.',
+      metadataRefreshStarted: 'Обновление метаданных запущено.',
       cancelRequested: 'Запрос на отмену отправлен.',
       reprobeDone: 'Повторный анализ FFprobe завершён.',
       optimizeQueued: 'Задача оптимизации добавлена в очередь.',
@@ -987,6 +1005,11 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       generateSample: 'Створити тестову бібліотеку',
       generating: 'Створення...',
       scanAll: 'Сканувати все',
+      fetchMissingMetadata: 'Довантажити метадані',
+      fetchMissingHint: 'Завантажити з TMDB те, чого ще немає в кеші: описи, акторів, постери, фони, назви й кадри серій — для всіх мов клієнтів.',
+      refreshAllMetadata: 'Оновити всі метадані',
+      refreshAllHint: 'Знову запитати TMDB для всіх елементів і замінити описи та зображення в кеші. Заблоковані вручну не змінюються.',
+      refreshAllConfirm: 'Оновити метадані всієї бібліотеки з TMDB? Для великої бібліотеки це займе час.',
       newLibName: 'Назва бібліотеки',
       newLibPlaceholder: 'наприклад, Сімейні фільми',
       description: 'Опис',
@@ -1101,6 +1124,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       rootAdded: 'Кореневу теку додано.',
       rootRemoved: 'Теку відвʼязано (файли на диску не змінено).',
       scanStarted: 'Сканування бібліотеки запущено.',
+      metadataRefreshStarted: 'Оновлення метаданих запущено.',
       cancelRequested: 'Запит на скасування надіслано.',
       reprobeDone: 'Повторний аналіз FFprobe завершено.',
       optimizeQueued: 'Завдання оптимізації додано до черги.',

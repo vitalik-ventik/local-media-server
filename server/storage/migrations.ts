@@ -265,4 +265,22 @@ export const MIGRATIONS: Migration[] = [
       db.exec(`ALTER TABLE track_preferences ADD COLUMN preferred_track_ordinal INTEGER;`);
     },
   },
+  {
+    version: 4,
+    name: 'episode_stills_and_localizations',
+    up: (db) => {
+      // Episode stills and per-language episode names/descriptions from TMDB
+      db.exec(`
+        ALTER TABLE episodes ADD COLUMN still_asset_id TEXT REFERENCES artwork_assets(id) ON DELETE SET NULL;
+        CREATE TABLE IF NOT EXISTS episode_localizations (
+          episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+          lang TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          overview TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (episode_id, lang)
+        );
+      `);
+    },
+  },
 ];

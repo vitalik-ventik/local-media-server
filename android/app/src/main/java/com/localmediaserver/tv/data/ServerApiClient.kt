@@ -103,7 +103,10 @@ data class EpisodeModel(
     val title: String,
     val files: List<MediaFileModel>,
     val positionMs: Long,
-    val isCompleted: Boolean
+    val isCompleted: Boolean,
+    /** Episode still from TMDB, when the server has one. */
+    val stillUrl: String? = null,
+    val overview: String = ""
 )
 
 data class PlaybackSessionModel(
@@ -348,9 +351,8 @@ class ServerApiClient(private var baseUrl: String) {
         return MediaDetailsResponse(item = item, files = files, seasons = seasons, cast = cast)
     }
 
-    suspend fun getSeasonEpisodes(seasonId: String, clientId: String?): List<EpisodeModel> {
-        val q = if (clientId != null) "?clientId=$clientId" else ""
-        val json = getJson("/api/v1/seasons/$seasonId/episodes$q")
+    suspend fun getSeasonEpisodes(seasonId: String, clientId: String?, lang: String? = null): List<EpisodeModel> {
+        val json = getJson(appendQuery(appendLang("/api/v1/seasons/$seasonId/episodes", lang), "clientId", clientId))
         val arr = json.optJSONArray("episodes") ?: JSONArray()
         return (0 until arr.length()).map { i ->
             val e = arr.getJSONObject(i)
@@ -363,7 +365,9 @@ class ServerApiClient(private var baseUrl: String) {
                 title = e.getString("title"),
                 files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) },
                 positionMs = prog?.optLong("position_ms", 0L) ?: 0L,
-                isCompleted = prog?.optInt("is_completed", 0) == 1
+                isCompleted = prog?.optInt("is_completed", 0) == 1,
+                stillUrl = absoluteUrl(if (e.isNull("stillUrl")) null else e.optString("stillUrl")),
+                overview = e.optString("overview", "")
             )
         }
     }
@@ -393,9 +397,8 @@ class ServerApiClient(private var baseUrl: String) {
         }
     }
 
-    suspend fun getNextEpisode(seriesId: String, clientId: String?): EpisodeModel? {
-        val q = if (clientId != null) "?clientId=$clientId" else ""
-        val json = getJson("/api/v1/series/$seriesId/next-episode$q")
+    suspend fun getNextEpisode(seriesId: String, clientId: String?, lang: String? = null): EpisodeModel? {
+        val json = getJson(appendQuery(appendLang("/api/v1/series/$seriesId/next-episode", lang), "clientId", clientId))
         val ep = json.optJSONObject("nextEpisode") ?: return null
         val fArr = ep.optJSONArray("files") ?: JSONArray()
         return EpisodeModel(
@@ -405,7 +408,9 @@ class ServerApiClient(private var baseUrl: String) {
             title = ep.getString("title"),
             files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) },
             positionMs = ep.optLong("position_ms", 0L),
-            isCompleted = ep.optInt("is_completed", 0) == 1
+            isCompleted = ep.optInt("is_completed", 0) == 1,
+            stillUrl = absoluteUrl(if (ep.isNull("stillUrl")) null else ep.optString("stillUrl")),
+            overview = ep.optString("overview", "")
         )
     }
 

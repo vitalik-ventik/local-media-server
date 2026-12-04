@@ -48,6 +48,29 @@ export interface MetadataSearchResult {
   cast?: CastMemberResult[];
 }
 
+export interface EpisodeDetailsResult {
+  episodeNumber: number;
+  name: string;
+  overview: string;
+  stillPath: string | null;
+  airDate: string | null;
+}
+
+export interface SeasonDetailsResult {
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  posterPath: string | null;
+  episodes: EpisodeDetailsResult[];
+}
+
+export interface TmdbFetchOptions {
+  /** Ask TMDB again instead of using the copy cached on disk. */
+  refresh?: boolean;
+}
+
+export type ArtworkAssetType = 'POSTER' | 'BACKDROP' | 'PROFILE' | 'STILL';
+
 export class TmdbProvider {
   private lastRequestAt = 0;
   private readonly minIntervalMs = 260;
@@ -61,6 +84,11 @@ export class TmdbProvider {
 
   private getProfilesDir(): string {
     return path.join(path.dirname(this.postersDir), 'profiles');
+  }
+
+  /** Episode stills live next to posters, backdrops and profiles. */
+  public getStillsDir(): string {
+    return path.join(path.dirname(this.postersDir), 'stills');
   }
 
   private async throttle(): Promise<void> {
@@ -146,6 +174,7 @@ export class TmdbProvider {
     tmdbId: number,
     type: MediaType,
     lang: SupportedMetaLang = 'en',
+    options: TmdbFetchOptions = {},
   ): Promise<MetadataSearchResult | null> {
     if (!Number.isInteger(tmdbId) || tmdbId <= 0) return null;
 
@@ -153,7 +182,7 @@ export class TmdbProvider {
     const cacheFile = path.resolve(baseCacheDir, `tmdb-${type.toLowerCase()}-${tmdbId}-${lang}.json`);
     if (!cacheFile.startsWith(baseCacheDir + path.sep)) return null;
 
-    if (fs.existsSync(cacheFile)) {
+    if (!options.refresh && fs.existsSync(cacheFile)) {
       try {
         return JSON.parse(fs.readFileSync(cacheFile, 'utf-8')) as MetadataSearchResult;
       } catch {
@@ -231,9 +260,75 @@ export class TmdbProvider {
     }
   }
 
+  /**
+   * One season of a series: episode names, descriptions and stills in [lang].
+   * Cached on disk like details; a season TMDB does not know is remembered too,
+   * so later library refreshes do not ask again (unless [options.refresh]).
+   */
+  public async getSeason(
+    tvId: number,
+    seasonNumber: number,
+    lang: SupportedMetaLang = 'en',
+    options: TmdbFetchOptions = {},
+  ): Promise<SeasonDetailsResult | null> {
+    if (!Number.isInteger(tvId) || tvId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) return null;
+
+    const baseCacheDir = path.resolve(this.metadataCacheDir);
+    const cacheFile = path.resolve(baseCacheDir, `tmdb-season-${tvId}-${seasonNumber}-${lang}.json`);
+    if (!cacheFile.startsWith(baseCacheDir + path.sep)) return null;
+
+    if (!options.refresh && fs.existsSync(cacheFile)) {
+      try {
+        const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf-8')) as SeasonDetailsResult | { notFound: true };
+        return 'notFound' in cached ? null : cached;
+      } catch {
+        // ignore corrupt cache
+      }
+    }
+
+    const apiKey = this.getApiKey().trim();
+    if (!apiKey) return null;
+
+    const url = new URL(`https://api.themoviedb.org/3/tv/${tvId}/season/${seasonNumber}`);
+    url.searchParams.set('api_key', apiKey);
+    url.searchParams.set('language', toTmdbLanguage(lang));
+
+    try {
+      await this.throttle();
+      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+      if (res.status === 404) {
+        fs.mkdirSync(baseCacheDir, { recursive: true });
+        fs.writeFileSync(cacheFile, JSON.stringify({ notFound: true }), 'utf-8');
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = (await res.json()) as any;
+      const result: SeasonDetailsResult = {
+        seasonNumber,
+        name: String(data.name || ''),
+        overview: String(data.overview || ''),
+        posterPath: data.poster_path ? String(data.poster_path) : null,
+        episodes: (Array.isArray(data.episodes) ? data.episodes : [])
+          .filter((e: any) => Number.isInteger(Number(e?.episode_number)))
+          .map((e: any) => ({
+            episodeNumber: Number(e.episode_number),
+            name: String(e.name || ''),
+            overview: String(e.overview || ''),
+            stillPath: e.still_path ? String(e.still_path) : null,
+            airDate: e.air_date ? String(e.air_date) : null,
+          })),
+      };
+      fs.mkdirSync(baseCacheDir, { recursive: true });
+      fs.writeFileSync(cacheFile, JSON.stringify(result, null, 2), 'utf-8');
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
   public async cacheArtwork(
     db: DatabaseSync,
-    assetType: 'POSTER' | 'BACKDROP' | 'PROFILE',
+    assetType: ArtworkAssetType,
     providerPath: string | null,
   ): Promise<string | null> {
     if (!providerPath || !providerPath.startsWith('/') || providerPath.includes('..')) return null;
@@ -248,14 +343,18 @@ export class TmdbProvider {
       return existing.id;
     }
 
-    const size = assetType === 'POSTER' ? 'w500' : assetType === 'PROFILE' ? 'w185' : 'w1280';
+    // Stills: w300 is the largest TMDB size short of the original and enough for a TV episode tile
+    const size =
+      assetType === 'POSTER' ? 'w500' : assetType === 'PROFILE' ? 'w185' : assetType === 'STILL' ? 'w300' : 'w1280';
     const imageUrl = `https://image.tmdb.org/t/p/${size}${providerPath}`;
     const targetDir = path.resolve(
       assetType === 'POSTER'
         ? this.postersDir
         : assetType === 'PROFILE'
           ? this.getProfilesDir()
-          : this.backdropsDir,
+          : assetType === 'STILL'
+            ? this.getStillsDir()
+            : this.backdropsDir,
     );
     fs.mkdirSync(targetDir, { recursive: true });
     const safeName = path.basename(providerPath).replace(/[^a-zA-Z0-9._-]/g, '_');

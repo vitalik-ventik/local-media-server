@@ -5,6 +5,8 @@ import { v4 as uuidv4 } from 'uuid';
 import type { DatabaseSync } from 'node:sqlite';
 import { logger } from '../../logger.ts';
 import type { JobStatus, JobType, ServerConfig } from '../../types.ts';
+import type { LibraryEnricher, MetadataRefreshMode } from '../metadata/libraryEnricher.ts';
+import type { SupportedMetaLang } from '../metadata/tmdbProvider.ts';
 import type { ServerPaths } from '../../config.ts';
 import {
   isSubtitleFile,
@@ -128,7 +130,9 @@ export class JobManager {
           ? cfg.maxScanWorkers
           : item.jobType === 'OPTIMIZE'
             ? cfg.maxOptimizationJobs
-            : cfg.maxFfprobeWorkers;
+            : item.jobType === 'METADATA'
+              ? 1 // TMDB requests are throttled anyway; two refreshes would only race
+              : cfg.maxFfprobeWorkers;
 
       if (runningByType(item.jobType) >= limit) {
         i++;
@@ -203,6 +207,38 @@ export class JobManager {
         .prepare(`UPDATE background_jobs SET progress = ?, message = ? WHERE id = ?`)
         .run(Math.min(1, Math.max(0, progress)), message, jobId);
     }
+  }
+
+  /**
+   * Fills (MISSING) or refreshes (ALL) TMDB metadata and artwork for the whole library.
+   * While a refresh is waiting to start, asking again returns that job instead of queueing another.
+   */
+  public startMetadataRefresh(enricher: LibraryEnricher, mode: MetadataRefreshMode, langs?: SupportedMetaLang[]): string {
+    const queued = this.jobQueue.find((j) => j.jobType === 'METADATA');
+    if (queued) {
+      const row = this.db.prepare('SELECT parameters_json FROM background_jobs WHERE id = ?').get(queued.jobId) as
+        | { parameters_json: string }
+        | undefined;
+      const queuedMode = row ? (JSON.parse(row.parameters_json || '{}') as { mode?: string }).mode : undefined;
+      // A queued full refresh covers a request to fill gaps, not the other way round
+      if (queuedMode === mode || queuedMode === 'ALL') return queued.jobId;
+    }
+    return this.enqueue('METADATA', { mode, langs: langs ?? null }, async (jobId, signal) => {
+      const result = await enricher.refreshLibrary({
+        mode,
+        langs,
+        signal,
+        onProgress: (done, total, title) => {
+          this.updateProgress(jobId, total > 0 ? done / total : 1, `${done}/${total} · ${title}`);
+        },
+      });
+      this.updateProgress(
+        jobId,
+        1,
+        `Done: ${result.items} items` + (result.failedItems ? `, ${result.failedItems} failed` : ''),
+        { ...result },
+      );
+    });
   }
 
   public startLibraryScan(libraryId?: string, rootId?: string): string {
