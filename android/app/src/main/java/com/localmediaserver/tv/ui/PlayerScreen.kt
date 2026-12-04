@@ -1752,9 +1752,7 @@ private fun UpNextOverlay(
     ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = Color(0xFF0F172A),
-            border = BorderStroke(1.dp, Color(0xFF334155)),
-            shadowElevation = 24.dp
+            color = Color(0xFF0B0F14).copy(alpha = 0.94f)
         ) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text(
@@ -1776,20 +1774,21 @@ private fun UpNextOverlay(
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvConfigButton(
+                    PlayerPill(
+                        icon = Icons.Default.SkipNext,
+                        label = stringResource(R.string.btn_play_now),
+                        value = null,
                         modifier = Modifier.focusRequester(playNowFocusRequester),
                         onFocused = {},
                         onClick = onPlayNow
-                    ) {
-                        Icon(Icons.Default.SkipNext, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.btn_play_now))
-                    }
-                    TvConfigButton(onFocused = {}, onClick = onCancel) {
-                        Icon(Icons.Default.Close, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.btn_cancel))
-                    }
+                    )
+                    PlayerPill(
+                        icon = Icons.Default.Close,
+                        label = stringResource(R.string.btn_cancel),
+                        value = null,
+                        onFocused = {},
+                        onClick = onCancel
+                    )
                 }
             }
         }
