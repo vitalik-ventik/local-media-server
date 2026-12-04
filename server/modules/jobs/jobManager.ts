@@ -26,6 +26,7 @@ interface RunningJobHandle {
 export class JobManager {
   private readonly runningJobs = new Map<string, RunningJobHandle>();
   private readonly jobQueue: Array<{ jobId: string; jobType: JobType; run: (signal: AbortSignal) => Promise<void> }> = [];
+  private readonly finishListeners: Array<(jobType: JobType) => void> = [];
 
   constructor(
     private readonly db: DatabaseSync,
@@ -46,6 +47,11 @@ export class JobManager {
     } catch {
       // ignore
     }
+  }
+
+  /** Called after any job ends (completed, failed or cancelled), once it has left the running set. */
+  public onJobFinished(listener: (jobType: JobType) => void): void {
+    this.finishListeners.push(listener);
   }
 
   public stopAll(): void {
@@ -176,6 +182,13 @@ export class JobManager {
         .finally(() => {
           this.runningJobs.delete(item.jobId);
           this.pumpQueue();
+          for (const listener of this.finishListeners) {
+            try {
+              listener(item.jobType);
+            } catch {
+              // a listener must never break the job queue
+            }
+          }
         });
     }
   }

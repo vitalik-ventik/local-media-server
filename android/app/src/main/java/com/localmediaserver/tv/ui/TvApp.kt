@@ -10,8 +10,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -26,6 +29,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -42,10 +46,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.localmediaserver.tv.BuildConfig
@@ -54,8 +60,17 @@ import com.localmediaserver.tv.data.*
 import com.localmediaserver.tv.updater.AppUpdater
 import com.localmediaserver.tv.updater.ReleaseInfo
 import com.localmediaserver.tv.updater.UpdateCheckResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private enum class TvTab(val titleRes: Int) {
     HOME(R.string.nav_home),
@@ -97,7 +112,10 @@ fun TvApp(
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
 
-        val savedServerUrl by prefs.serverUrlFlow.collectAsState(initial = "")
+        // null until DataStore has been read, so the connect screen does not flash on startup
+        val serverUrlOrNullFlow = remember(prefs) { prefs.serverUrlFlow.map<String, String?> { it } }
+        val savedServerUrlOrNull by serverUrlOrNullFlow.collectAsState(initial = null)
+        val savedServerUrl = savedServerUrlOrNull ?: ""
         val savedFriendlyName by prefs.friendlyNameFlow.collectAsState(initial = "Android TV Box")
 
         var apiClient by remember { mutableStateOf(ServerApiClient(savedServerUrl)) }
@@ -105,19 +123,42 @@ fun TvApp(
         var registeredClientId by remember { mutableStateOf<String?>(null) }
         var connectedServerName by remember { mutableStateOf<String?>(null) }
         var connectionError by remember { mutableStateOf(false) }
+        var isConnecting by remember { mutableStateOf(false) }
+        // True while the automatic connect to the saved server runs at startup
+        var autoConnectPending by remember { mutableStateOf(true) }
+        // Result of the last connect started from Settings: null = none yet
+        var settingsConnectResult by remember { mutableStateOf<Boolean?>(null) }
 
         var activeTab by remember { mutableStateOf(TvTab.HOME) }
         var selectedItemId by remember { mutableStateOf<String?>(null) }
         var activePlayback by remember { mutableStateOf<ActivePlaybackRequest?>(null) }
         var progressVersion by remember { mutableIntStateOf(0) }
+        // Card to focus again when returning from the detail screen or the player
+        var restoreFocusKey by remember { mutableStateOf<String?>(null) }
 
         // Library state
         var continueWatching by remember { mutableStateOf<List<ContinueWatchingItemModel>>(emptyList()) }
-        var movies by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
-        var series by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
-        var cartoons by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
+        var recentlyAdded by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
+        // Grids load page by page as the user scrolls, not the whole library at startup
+        val movies = remember { PagedCatalog("/api/v1/catalog/movies") }
+        val series = remember { PagedCatalog("/api/v1/catalog/series") }
+        val cartoons = remember { PagedCatalog("/api/v1/catalog/cartoons") }
+        val pagedCatalogs = remember { listOf(movies, series, cartoons) }
+        var libraryLoading by remember { mutableStateOf(false) }
+        var libraryError by remember { mutableStateOf(false) }
         var searchQuery by remember { mutableStateOf("") }
         var searchResults by remember { mutableStateOf<List<MediaItemModel>>(emptyList()) }
+        var searchInFlight by remember { mutableStateOf(false) }
+        var searchJob by remember { mutableStateOf<Job?>(null) }
+
+        // Scroll positions live here so they survive the detail screen and the player
+        val homeListState = rememberLazyListState()
+        val continueRowState = rememberLazyListState()
+        val recentRowState = rememberLazyListState()
+        val moviesGridState = rememberLazyGridState()
+        val seriesGridState = rememberLazyGridState()
+        val cartoonsGridState = rememberLazyGridState()
+        val searchGridState = rememberLazyGridState()
 
         // App Updater state
         var updateChecking by remember { mutableStateOf(false) }
@@ -138,22 +179,40 @@ fun TvApp(
 
         fun refreshLibraryData(client: ServerApiClient, clientId: String?, lang: String = currentLocale) {
             scope.launch {
-                runCatching {
-                    movies = client.fetchCatalog("/api/v1/catalog/movies", lang)
-                    series = client.fetchCatalog("/api/v1/catalog/series", lang)
-                    cartoons = client.fetchCatalog("/api/v1/catalog/cartoons", lang)
-                    if (!clientId.isNullOrBlank()) {
-                        continueWatching = client.getContinueWatching(clientId, lang)
+                libraryLoading = true
+                // Lists load in parallel; one failing list no longer blocks the others
+                // A refresh replaces what is loaded; a page load still in flight must not append to it
+                pagedCatalogs.forEach { it.generation++ }
+                val results = coroutineScope {
+                    // Reload as many items as are already shown, so progress updates keep the grid's scroll position
+                    val catalogReqs = pagedCatalogs.map { cat ->
+                        val count = maxOf(CATALOG_PAGE_SIZE, cat.items.size)
+                        async { runCatching { client.fetchCatalogRange(cat.endpoint, 0, count, lang, clientId) } }
                     }
+                    val recentReq = async { runCatching { client.fetchCatalog("/api/v1/catalog/recent?limit=30", lang, clientId) } }
+                    val cwReq = async {
+                        if (clientId.isNullOrBlank()) Result.success(emptyList<ContinueWatchingItemModel>())
+                        else runCatching { client.getContinueWatching(clientId, lang) }
+                    }
+                    Triple(catalogReqs.awaitAll(), recentReq.await(), cwReq.await())
                 }
+                val (pages, recent, cw) = results
+                pages.forEachIndexed { i, page ->
+                    page.onSuccess { pagedCatalogs[i].replaceWith(it) }
+                }
+                recent.onSuccess { recentlyAdded = it }
+                cw.onSuccess { continueWatching = it }
+                libraryError = pages.any { it.isFailure } || recent.isFailure || cw.isFailure
+                libraryLoading = false
             }
         }
 
         suspend fun connectToServer(url: String, friendlyName: String): Boolean {
-            val clean = url.trim().trimEnd('/')
+            val clean = normalizeServerUrl(url)
             if (clean.isBlank()) return false
             val client = ServerApiClient(clean)
-            return runCatching {
+            isConnecting = true
+            val ok = runCatching {
                 val name = client.getServerName()
                 val instId = installationId.ifBlank { prefs.getOrCreateInstallationId() }
                 installationId = instId
@@ -169,6 +228,34 @@ fun TvApp(
                 connectionError = true
                 false
             }
+            isConnecting = false
+            return ok
+        }
+
+        fun loadMore(cat: PagedCatalog) {
+            if (cat.loadingMore || !cat.hasMore || libraryLoading) return
+            val generation = cat.generation
+            val client = apiClient
+            cat.loadingMore = true
+            scope.launch {
+                val page = runCatching {
+                    client.fetchCatalogRange(cat.endpoint, cat.items.size, CATALOG_PAGE_SIZE, currentLocale, registeredClientId)
+                }.getOrNull()
+                if (page != null && generation == cat.generation) cat.append(page)
+                // After a failed page, wait before the grid may ask again, so an offline server is not hammered
+                if (page == null) delay(LOAD_MORE_RETRY_MS)
+                cat.loadingMore = false
+            }
+        }
+
+        fun openMedia(itemId: String, focusKey: String) {
+            restoreFocusKey = focusKey
+            selectedItemId = itemId
+        }
+
+        fun startPlayback(req: ActivePlaybackRequest, focusKey: String?) {
+            restoreFocusKey = focusKey
+            activePlayback = req
         }
 
         LaunchedEffect(Unit) {
@@ -177,10 +264,12 @@ fun TvApp(
             updateResult = AppUpdater.checkForUpdates()
         }
 
-        LaunchedEffect(savedServerUrl) {
-            if (savedServerUrl.isNotBlank() && connectedServerName == null) {
-                connectToServer(savedServerUrl, savedFriendlyName)
+        LaunchedEffect(savedServerUrlOrNull) {
+            val saved = savedServerUrlOrNull ?: return@LaunchedEffect
+            if (saved.isNotBlank() && connectedServerName == null && !isConnecting) {
+                connectToServer(saved, savedFriendlyName)
             }
+            autoConnectPending = false
         }
 
         LaunchedEffect(currentLocale) {
@@ -228,6 +317,16 @@ fun TvApp(
                             }
                         }
                     } else null,
+                    peekNextEpisodeLabel = if (playbackReq.episodeId != null) {
+                        suspend {
+                            apiClient.getNextEpisode(playbackReq.mediaItemId, clientIdForPlayback)
+                                ?.takeIf { next ->
+                                    next.id != playbackReq.episodeId &&
+                                        next.files.any { it.availability == "AVAILABLE" }
+                                }
+                                ?.let { next -> "S${next.seasonNumber}E${next.episodeNumber} ${next.title}".trim() }
+                        }
+                    } else null,
                     onClose = {
                         activePlayback = null
                         progressVersion++
@@ -241,15 +340,22 @@ fun TvApp(
                 color = MaterialTheme.colorScheme.background
             ) {
                 val currentItemId = selectedItemId
-                if (connectedServerName == null && activeTab != TvTab.SETTINGS) {
+                val showStartupSplash = savedServerUrlOrNull == null ||
+                    (autoConnectPending && savedServerUrl.isNotBlank() && connectedServerName == null)
+                if (showStartupSplash && activeTab != TvTab.SETTINGS) {
+                    StartupSplash(serverUrl = savedServerUrl)
+                } else if (connectedServerName == null && activeTab != TvTab.SETTINGS) {
                     // If not connected yet and not explicitly in Settings, show Server Connection setup
                     ServerConnectionScreen(
                         initialUrl = savedServerUrl,
                         hasError = connectionError,
+                        isConnecting = isConnecting,
                         updateAvailable = (updateResult as? UpdateCheckResult.UpdateAvailable)?.release,
                         onConnect = { url ->
-                            scope.launch {
-                                connectToServer(url, savedFriendlyName)
+                            if (!isConnecting) {
+                                scope.launch {
+                                    connectToServer(url, savedFriendlyName)
+                                }
                             }
                         },
                         onOpenSettings = { activeTab = TvTab.SETTINGS }
@@ -265,10 +371,11 @@ fun TvApp(
                         progressVersion = progressVersion,
                         onBack = { selectedItemId = null },
                         onProgressChanged = { refreshLibraryData(apiClient, registeredClientId) },
-                        onStartPlayback = { req -> activePlayback = req }
+                        onStartPlayback = { req -> startPlayback(req, restoreFocusKey) }
                     )
                 } else {
                     BackHandler(enabled = activeTab != TvTab.HOME) {
+                        restoreFocusKey = null
                         activeTab = TvTab.HOME
                     }
                     Column(
@@ -319,7 +426,10 @@ fun TvApp(
                             FocusableTabButton(
                                 selected = isSelected,
                                 label = stringResource(tab.titleRes),
-                                onClick = { activeTab = tab }
+                                onClick = {
+                                    if (activeTab != tab) restoreFocusKey = null
+                                    activeTab = tab
+                                }
                             )
                         }
                     }
@@ -328,42 +438,85 @@ fun TvApp(
                 Spacer(Modifier.height(24.dp))
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    val onFocusRestored = { restoreFocusKey = null }
                     when (activeTab) {
                         TvTab.HOME -> HomeTabContent(
                             continueWatching = continueWatching,
-                            recentCatalog = (movies + series + cartoons).distinctBy { it.id },
-                            onSelectMedia = { selectedItemId = it },
-                            onStartPlayback = { req -> activePlayback = req },
+                            recentlyAdded = recentlyAdded,
+                            isLoading = libraryLoading,
+                            hasError = libraryError,
+                            listState = homeListState,
+                            continueRowState = continueRowState,
+                            recentRowState = recentRowState,
+                            restoreFocusKey = restoreFocusKey,
+                            onFocusRestored = onFocusRestored,
+                            onSelectMedia = { id, focusKey -> openMedia(id, focusKey) },
+                            onStartPlayback = { req, focusKey -> startPlayback(req, focusKey) },
                             onRefresh = { refreshLibraryData(apiClient, registeredClientId) }
                         )
                         TvTab.MOVIES -> CatalogGridContent(
-                            items = movies,
-                            onSelectMedia = { selectedItemId = it }
+                            items = movies.items,
+                            isLoading = libraryLoading,
+                            isLoadingMore = movies.loadingMore,
+                            onLoadMore = { loadMore(movies) },
+                            gridState = moviesGridState,
+                            restoreFocusKey = restoreFocusKey,
+                            onFocusRestored = onFocusRestored,
+                            onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.SERIES -> CatalogGridContent(
-                            items = series,
-                            onSelectMedia = { selectedItemId = it }
+                            items = series.items,
+                            isLoading = libraryLoading,
+                            isLoadingMore = series.loadingMore,
+                            onLoadMore = { loadMore(series) },
+                            gridState = seriesGridState,
+                            restoreFocusKey = restoreFocusKey,
+                            onFocusRestored = onFocusRestored,
+                            onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.CARTOONS -> CatalogGridContent(
-                            items = cartoons,
-                            onSelectMedia = { selectedItemId = it }
+                            items = cartoons.items,
+                            isLoading = libraryLoading,
+                            isLoadingMore = cartoons.loadingMore,
+                            onLoadMore = { loadMore(cartoons) },
+                            gridState = cartoonsGridState,
+                            restoreFocusKey = restoreFocusKey,
+                            onFocusRestored = onFocusRestored,
+                            onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.SEARCH -> SearchTabContent(
                             query = searchQuery,
                             results = searchResults,
+                            isSearching = searchInFlight,
+                            gridState = searchGridState,
+                            restoreFocusKey = restoreFocusKey,
+                            onFocusRestored = onFocusRestored,
                             onQueryChange = { q ->
                                 searchQuery = q
-                                scope.launch {
-                                    searchResults = if (q.isBlank()) {
-                                        emptyList()
-                                    } else {
-                                        runCatching {
-                                            apiClient.fetchCatalog("/api/v1/search?q=${Uri.encode(q)}", currentLocale)
+                                // Debounce typing and drop the previous request, so late answers never overwrite newer ones
+                                searchJob?.cancel()
+                                if (q.isBlank()) {
+                                    searchResults = emptyList()
+                                    searchInFlight = false
+                                } else {
+                                    searchInFlight = true
+                                    searchJob = scope.launch {
+                                        delay(SEARCH_DEBOUNCE_MS)
+                                        val found = runCatching {
+                                            apiClient.fetchCatalog(
+                                                "/api/v1/search?q=${Uri.encode(q.trim())}",
+                                                currentLocale,
+                                                registeredClientId
+                                            )
                                         }.getOrDefault(emptyList())
+                                        // runCatching also swallows cancellation: a superseded search must not touch the UI
+                                        ensureActive()
+                                        searchResults = found
+                                        searchInFlight = false
                                     }
                                 }
                             },
-                            onSelectMedia = { selectedItemId = it }
+                            onSelectMedia = { openMedia(it, it) }
                         )
                         TvTab.SETTINGS -> SettingsTabContent(
                             currentLocale = currentLocale,
@@ -372,10 +525,16 @@ fun TvApp(
                             friendlyName = savedFriendlyName,
                             api = apiClient,
                             isConnected = connectedServerName != null,
+                            connectedServerName = connectedServerName,
+                            isConnecting = isConnecting,
+                            connectResult = settingsConnectResult,
                             onSaveServerAndDevice = { newUrl, newName ->
-                                scope.launch {
-                                    prefs.saveFriendlyName(newName)
-                                    connectToServer(newUrl, newName)
+                                if (!isConnecting) {
+                                    settingsConnectResult = null
+                                    scope.launch {
+                                        prefs.saveFriendlyName(newName)
+                                        settingsConnectResult = connectToServer(newUrl, newName)
+                                    }
                                 }
                             },
                             updateChecking = updateChecking,
@@ -403,10 +562,12 @@ fun TvApp(
                                     isDownloadingApk = false
                                     res.onSuccess { apkFile ->
                                         AppUpdater.installApk(context, apkFile).onFailure { err ->
-                                            updateStatusError = err.message ?: "Failed to launch installer"
+                                            updateStatusError = err.message
+                                                ?: context.getString(R.string.update_install_failed)
                                         }
                                     }.onFailure { err ->
-                                        updateStatusError = err.message ?: "Download failed"
+                                        updateStatusError = err.message
+                                            ?: context.getString(R.string.update_download_failed)
                                     }
                                 }
                             }
@@ -420,24 +581,91 @@ fun TvApp(
     }
 }
 
+private const val SEARCH_DEBOUNCE_MS = 350L
+private const val CATALOG_PAGE_SIZE = 60
+/** Start loading the next page when focus gets within this many items of the end. */
+private const val LOAD_MORE_THRESHOLD = 12
+private const val LOAD_MORE_RETRY_MS = 3000L
+
+/** One catalog grid's loaded items; more pages are appended as the user scrolls. */
+private class PagedCatalog(val endpoint: String) {
+    var items by mutableStateOf<List<MediaItemModel>>(emptyList())
+    var hasMore by mutableStateOf(true)
+    var loadingMore by mutableStateOf(false)
+    /** Bumped by every full refresh; a page loaded for an older generation is dropped. */
+    var generation = 0
+
+    fun replaceWith(page: CatalogPage) {
+        items = page.items.distinctBy { it.id }
+        hasMore = page.hasMore
+    }
+
+    fun append(page: CatalogPage) {
+        items = (items + page.items).distinctBy { it.id }
+        hasMore = page.hasMore
+    }
+}
+private const val DEFAULT_SERVER_PORT = 3000
+
+/**
+ * Accepts what people type on a TV remote: adds http:// when the scheme is missing,
+ * and the default port when neither scheme nor port was given (e.g. "192.168.1.50").
+ */
+private fun normalizeServerUrl(raw: String): String {
+    val trimmed = raw.trim().trimEnd('/')
+    if (trimmed.isBlank()) return ""
+    if (trimmed.contains("://")) return trimmed
+    val hostPart = trimmed.substringBefore('/')
+    val hasPort = hostPart.substringAfterLast(']').contains(':')
+    return if (hasPort) "http://$trimmed" else "http://$hostPart:$DEFAULT_SERVER_PORT${trimmed.removePrefix(hostPart)}"
+}
+
+@Composable
+private fun StartupSplash(serverUrl: String) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            if (serverUrl.isNotBlank()) {
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = stringResource(R.string.loading_connecting, serverUrl),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ServerConnectionScreen(
     initialUrl: String,
     hasError: Boolean,
+    isConnecting: Boolean,
     updateAvailable: ReleaseInfo?,
     onConnect: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // The address stays prefilled: editing a few digits with a remote is easier than typing it all
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl.ifBlank { "http://192.168.1.100:3000" }) }
     var discovering by remember { mutableStateOf(false) }
     var discovered by remember { mutableStateOf<List<DiscoveredServer>>(emptyList()) }
-    val connectFocusRequester = remember { FocusRequester() }
+    var discoveryFinished by remember { mutableStateOf(false) }
+    val discoverFocusRequester = remember { FocusRequester() }
+    val firstFoundFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         delay(50)
-        runCatching { connectFocusRequester.requestFocus() }
+        runCatching { discoverFocusRequester.requestFocus() }
+    }
+
+    LaunchedEffect(discovered) {
+        if (discovered.isNotEmpty()) {
+            delay(50)
+            runCatching { firstFoundFocusRequester.requestFocus() }
+        }
     }
 
     Column(
@@ -484,6 +712,58 @@ private fun ServerConnectionScreen(
                     }
                 }
 
+                // LAN discovery first: it is the quickest path with a remote, so it gets the initial focus
+                Spacer(Modifier.height(20.dp))
+                FocusableActionButton(
+                    onClick = {
+                        if (!discovering) {
+                            scope.launch {
+                                discovering = true
+                                discoveryFinished = false
+                                discovered = LanDiscovery.discoverServers(context)
+                                discovering = false
+                                discoveryFinished = true
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(discoverFocusRequester)
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (discovering) stringResource(R.string.server_discovering)
+                        else stringResource(R.string.server_discover_btn)
+                    )
+                }
+
+                if (discovered.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    discovered.forEachIndexed { index, srv ->
+                        FocusableActionButton(
+                            onClick = {
+                                urlInput = srv.baseUrl
+                                onConnect(srv.baseUrl)
+                            },
+                            containerColor = Color(0xFF0F172A),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .then(if (index == 0) Modifier.focusRequester(firstFoundFocusRequester) else Modifier)
+                        ) {
+                            Text("${srv.serverName} — ${srv.baseUrl}")
+                        }
+                    }
+                } else if (discoveryFinished) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = stringResource(R.string.server_discover_none),
+                        color = Color(0xFFFBBF24),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+
                 Spacer(Modifier.height(20.dp))
                 OutlinedTextField(
                     value = urlInput,
@@ -493,7 +773,7 @@ private fun ServerConnectionScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (hasError) {
+                if (hasError && !isConnecting) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         text = stringResource(R.string.server_unreachable),
@@ -503,45 +783,20 @@ private fun ServerConnectionScreen(
                 }
 
                 Spacer(Modifier.height(20.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    FocusableActionButton(
-                        onClick = { onConnect(urlInput) },
-                        modifier = Modifier.focusRequester(connectFocusRequester)
-                    ) {
-                        Text(stringResource(R.string.server_connect_btn))
-                    }
-                    FocusableActionButton(
-                        onClick = {
-                            if (!discovering) {
-                                scope.launch {
-                                    discovering = true
-                                    discovered = LanDiscovery.discoverServers(context)
-                                    discovering = false
-                                }
-                            }
-                        },
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            if (discovering) stringResource(R.string.server_discovering)
-                            else stringResource(R.string.server_discover_btn)
+                FocusableActionButton(
+                    onClick = { onConnect(urlInput) },
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    if (isConnecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
                         )
-                    }
-                }
-
-                if (discovered.isNotEmpty()) {
-                    Spacer(Modifier.height(20.dp))
-                    discovered.forEach { srv ->
-                        FocusableActionButton(
-                            onClick = {
-                                urlInput = srv.baseUrl
-                                onConnect(srv.baseUrl)
-                            },
-                            containerColor = Color(0xFF0F172A),
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                        ) {
-                            Text("${srv.serverName} — ${srv.baseUrl}")
-                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.server_connecting))
+                    } else {
+                        Text(stringResource(R.string.server_connect_btn))
                     }
                 }
             }
@@ -552,24 +807,40 @@ private fun ServerConnectionScreen(
 @Composable
 private fun HomeTabContent(
     continueWatching: List<ContinueWatchingItemModel>,
-    recentCatalog: List<MediaItemModel>,
-    onSelectMedia: (String) -> Unit,
-    onStartPlayback: (ActivePlaybackRequest) -> Unit,
+    recentlyAdded: List<MediaItemModel>,
+    isLoading: Boolean,
+    hasError: Boolean,
+    listState: LazyListState,
+    continueRowState: LazyListState,
+    recentRowState: LazyListState,
+    restoreFocusKey: String?,
+    onFocusRestored: () -> Unit,
+    onSelectMedia: (itemId: String, focusKey: String) -> Unit,
+    onStartPlayback: (ActivePlaybackRequest, focusKey: String) -> Unit,
     onRefresh: () -> Unit
 ) {
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+    LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(24.dp)) {
+        if (hasError) {
+            item(key = "library-error") {
+                LibraryErrorBanner(onRetry = onRefresh)
+            }
+        }
+
         if (continueWatching.isNotEmpty()) {
-            item {
+            item(key = "continue-watching") {
                 Text(
                     text = stringResource(R.string.section_continue_watching),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(12.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                LazyRow(state = continueRowState, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(continueWatching, key = { "${it.mediaItemId}:${it.episodeId ?: ""}" }) { cw ->
+                        val focusKey = "cw:${cw.mediaItemId}"
                         ContinueWatchingCard(
                             cw = cw,
+                            requestFocusOnAppear = restoreFocusKey == focusKey,
+                            onFocusRestored = onFocusRestored,
                             onClick = {
                                 val cwFile = cw.file
                                 if (cwFile != null) {
@@ -586,10 +857,11 @@ private fun HomeTabContent(
                                             title = displayTitle,
                                             initialPositionMs = cw.positionMs,
                                             seriesTitle = if (cw.episodeId != null) cw.title else null
-                                        )
+                                        ),
+                                        focusKey
                                     )
                                 } else {
-                                    onSelectMedia(cw.mediaItemId)
+                                    onSelectMedia(cw.mediaItemId, focusKey)
                                 }
                             }
                         )
@@ -598,14 +870,14 @@ private fun HomeTabContent(
             }
         }
 
-        item {
+        item(key = "recent-header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = stringResource(R.string.section_catalog),
+                    text = stringResource(R.string.section_recently_added),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -613,24 +885,42 @@ private fun HomeTabContent(
                     onClick = onRefresh,
                     containerColor = MaterialTheme.colorScheme.surfaceVariant
                 ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }
 
-        if (recentCatalog.isEmpty()) {
-            item {
-                Text(
-                    text = stringResource(R.string.empty_catalog),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyLarge
-                )
+        if (recentlyAdded.isEmpty()) {
+            item(key = "recent-empty") {
+                if (isLoading) {
+                    CircularProgressIndicator()
+                } else {
+                    Text(
+                        text = stringResource(R.string.empty_catalog),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                }
             }
         } else {
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    items(recentCatalog) { item ->
-                        MediaPosterCard(item = item, onClick = { onSelectMedia(item.id) })
+            item(key = "recent-row") {
+                LazyRow(state = recentRowState, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    items(recentlyAdded, key = { it.id }) { item ->
+                        val focusKey = "recent:${item.id}"
+                        MediaPosterCard(
+                            item = item,
+                            requestFocusOnAppear = restoreFocusKey == focusKey,
+                            onFocusRestored = onFocusRestored,
+                            onClick = { onSelectMedia(item.id, focusKey) }
+                        )
                     }
                 }
             }
@@ -639,28 +929,92 @@ private fun HomeTabContent(
 }
 
 @Composable
+private fun LibraryErrorBanner(onRetry: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF3F1D1D),
+        border = BorderStroke(1.dp, Color(0xFFEF4444)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.library_load_error),
+                color = Color(0xFFFCA5A5),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f)
+            )
+            FocusableActionButton(onClick = onRetry, containerColor = MaterialTheme.colorScheme.surfaceVariant) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.btn_retry))
+            }
+        }
+    }
+}
+
+@Composable
 private fun CatalogGridContent(
     items: List<MediaItemModel>,
-    onSelectMedia: (String) -> Unit
+    isLoading: Boolean,
+    gridState: LazyGridState,
+    restoreFocusKey: String?,
+    onFocusRestored: () -> Unit,
+    onSelectMedia: (String) -> Unit,
+    emptyText: String? = null,
+    isLoadingMore: Boolean = false,
+    onLoadMore: (() -> Unit)? = null
 ) {
+    if (onLoadMore != null) {
+        val currentOnLoadMore by rememberUpdatedState(onLoadMore)
+        // Restarts when loading ends too, so a grid already scrolled to the end asks again
+        LaunchedEffect(gridState, items.size, isLoading, isLoadingMore) {
+            snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                .map { last -> items.isNotEmpty() && last >= items.size - LOAD_MORE_THRESHOLD }
+                .distinctUntilChanged()
+                .filter { it }
+                .collect { currentOnLoadMore() }
+        }
+    }
+
     if (items.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = stringResource(R.string.empty_catalog),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyLarge
-            )
+            if (isLoading) {
+                CircularProgressIndicator()
+            } else {
+                Text(
+                    text = emptyText ?: stringResource(R.string.empty_catalog),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            }
         }
         return
     }
 
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Adaptive(minSize = 180.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        items(items) { item ->
-            MediaPosterCard(item = item, onClick = { onSelectMedia(item.id) })
+        items(items, key = { it.id }) { item ->
+            MediaPosterCard(
+                item = item,
+                requestFocusOnAppear = restoreFocusKey == item.id,
+                onFocusRestored = onFocusRestored,
+                onClick = { onSelectMedia(item.id) }
+            )
+        }
+        if (isLoadingMore) {
+            item(key = "loading-more", span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                }
+            }
         }
     }
 }
@@ -669,6 +1023,10 @@ private fun CatalogGridContent(
 private fun SearchTabContent(
     query: String,
     results: List<MediaItemModel>,
+    isSearching: Boolean,
+    gridState: LazyGridState,
+    restoreFocusKey: String?,
+    onFocusRestored: () -> Unit,
     onQueryChange: (String) -> Unit,
     onSelectMedia: (String) -> Unit
 ) {
@@ -682,7 +1040,25 @@ private fun SearchTabContent(
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(20.dp))
-        CatalogGridContent(items = results, onSelectMedia = onSelectMedia)
+        when {
+            query.isBlank() -> Unit
+            isSearching && results.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = stringResource(R.string.search_searching),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            }
+            else -> CatalogGridContent(
+                items = results,
+                isLoading = false,
+                gridState = gridState,
+                restoreFocusKey = restoreFocusKey,
+                onFocusRestored = onFocusRestored,
+                onSelectMedia = onSelectMedia,
+                emptyText = stringResource(R.string.search_no_results, query.trim())
+            )
+        }
     }
 }
 
@@ -724,7 +1100,7 @@ private fun MediaDetailScreen(
     LaunchedEffect(mediaItemId, currentLocale) {
         detailsReady = false
         runCatching {
-            val details = api.getMediaItemDetails(mediaItemId, currentLocale)
+            val details = api.getMediaItemDetails(mediaItemId, currentLocale, clientId)
             val availFiles = details.files.filter { it.availability == "AVAILABLE" }
             var loadedSeasonId: String? = null
             var loadedEpisodes: List<EpisodeModel> = emptyList()
@@ -750,10 +1126,14 @@ private fun MediaDetailScreen(
         detailsReady = true
     }
 
+    suspend fun reloadMovieProgress() {
+        runCatching { api.getMediaItemDetails(mediaItemId, currentLocale, clientId) }
+            .onSuccess { item = it.item }
+    }
+
     LaunchedEffect(progressVersion) {
-        if (detailsReady && seasons.isNotEmpty()) {
-            reloadSeriesProgress(selectedSeasonId)
-        }
+        if (!detailsReady) return@LaunchedEffect
+        if (seasons.isNotEmpty()) reloadSeriesProgress(selectedSeasonId) else reloadMovieProgress()
     }
 
     LaunchedEffect(selectedSeasonId) {
@@ -816,7 +1196,7 @@ private fun MediaDetailScreen(
             ) {
                 if (!currentItem.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = currentItem.posterUrl,
+                        model = rememberArtworkUrl(currentItem.posterUrl, if (isSeriesLayout) 112.dp else 170.dp),
                         contentDescription = currentItem.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -840,7 +1220,7 @@ private fun MediaDetailScreen(
                         )
                         currentItem.year?.let { y ->
                             Text(
-                                text = "$y · ${currentItem.type}",
+                                text = "$y · ${mediaTypeLabel(currentItem.type)}",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -894,23 +1274,75 @@ private fun MediaDetailScreen(
                     }
 
                     val chosenFile = files.firstOrNull { it.id == selectedFileId } ?: files.first()
-                    FocusableActionButton(
-                        modifier = Modifier.focusRequester(primaryActionFocusRequester),
-                        onClick = {
-                            onStartPlayback(
-                                ActivePlaybackRequest(
-                                    mediaItemId = currentItem.id,
-                                    episodeId = null,
-                                    file = chosenFile,
-                                    title = currentItem.title,
-                                    initialPositionMs = 0L
-                                )
+                    val movieProgress = currentItem.progress
+                    val resumeAtMs = movieProgress?.takeIf { it.isInProgress }?.positionMs ?: 0L
+                    fun playMovie(fromMs: Long) {
+                        onStartPlayback(
+                            ActivePlaybackRequest(
+                                mediaItemId = currentItem.id,
+                                episodeId = null,
+                                file = chosenFile,
+                                title = currentItem.title,
+                                initialPositionMs = fromMs
+                            )
+                        )
+                    }
+                    if (resumeAtMs > 0) {
+                        LinearProgressIndicator(
+                            progress = { movieProgress?.fraction ?: 0f },
+                            modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().height(4.dp)
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FocusableActionButton(
+                            modifier = Modifier.focusRequester(primaryActionFocusRequester),
+                            onClick = { playMovie(resumeAtMs) }
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (resumeAtMs > 0) stringResource(R.string.btn_resume_from, formatClockTime(resumeAtMs))
+                                else stringResource(R.string.btn_play)
                             )
                         }
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.btn_play))
+                        if (resumeAtMs > 0) {
+                            FocusableActionButton(
+                                onClick = { playMovie(0L) },
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.btn_start_over))
+                            }
+                        }
+                        if (clientId != null) {
+                            val watched = movieProgress?.isCompleted == true
+                            FocusableActionButton(
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { api.markWatched(clientId, currentItem.id, null, !watched) }
+                                        reloadMovieProgress()
+                                        onProgressChanged()
+                                    }
+                                },
+                                containerColor = if (watched) Color(0xFF065F46) else MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Icon(
+                                    imageVector = if (watched) Icons.Default.CheckCircle else Icons.Default.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (watched) stringResource(R.string.btn_watched)
+                                    else stringResource(R.string.btn_mark_watched)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1195,7 +1627,7 @@ private fun CastMemberTile(
             ) {
                 if (!actor.profileUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = actor.profileUrl,
+                        model = rememberArtworkUrl(actor.profileUrl, if (compact) 92.dp else 114.dp),
                         contentDescription = actor.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1231,6 +1663,9 @@ private fun SettingsTabContent(
     friendlyName: String,
     api: ServerApiClient,
     isConnected: Boolean,
+    connectedServerName: String?,
+    isConnecting: Boolean,
+    connectResult: Boolean?,
     onSaveServerAndDevice: (String, String) -> Unit,
     updateChecking: Boolean,
     updateResult: UpdateCheckResult?,
@@ -1443,8 +1878,36 @@ private fun SettingsTabContent(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(12.dp))
-                FocusableActionButton(onClick = { onSaveServerAndDevice(urlInput, nameInput) }) {
-                    Text(stringResource(R.string.server_connect_btn))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    FocusableActionButton(onClick = { onSaveServerAndDevice(urlInput, nameInput) }) {
+                        if (isConnecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.server_connecting))
+                        } else {
+                            Text(stringResource(R.string.server_connect_btn))
+                        }
+                    }
+                    when {
+                        isConnecting -> Unit
+                        connectResult == true && connectedServerName != null -> Text(
+                            text = stringResource(R.string.server_connect_ok, connectedServerName),
+                            color = Color(0xFF4ADE80),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        connectResult == false -> Text(
+                            text = stringResource(R.string.server_unreachable),
+                            color = Color(0xFFF87171),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
             }
         }
@@ -1547,7 +2010,9 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 private fun MediaPosterCard(
     item: MediaItemModel,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    requestFocusOnAppear: Boolean = false,
+    onFocusRestored: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "posterScale")
@@ -1562,12 +2027,15 @@ private fun MediaPosterCard(
         shadowElevation = if (focused) 12.dp else 0.dp,
         modifier = Modifier
             .width(180.dp)
+            .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .onFocusChanged { focused = it.isFocused }
     ) {
+        val progress = item.progress
+        val fullyWatched = progress != null && (progress.isCompleted || progress.allEpisodesWatched)
         Column {
             Box(
                 modifier = Modifier
@@ -1577,10 +2045,31 @@ private fun MediaPosterCard(
             ) {
                 if (!item.posterUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = item.posterUrl,
+                        model = rememberArtworkUrl(item.posterUrl, 180.dp),
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
+                    )
+                }
+                if (fullyWatched) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = stringResource(R.string.btn_watched),
+                        tint = Color(0xFF4ADE80),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .size(26.dp)
+                            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(13.dp))
+                    )
+                }
+                if (progress != null && progress.isInProgress) {
+                    LinearProgressIndicator(
+                        progress = { progress.fraction },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(4.dp)
                     )
                 }
             }
@@ -1593,8 +2082,16 @@ private fun MediaPosterCard(
                     fontWeight = FontWeight.SemiBold,
                     color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
                 )
+                val seriesPartlyWatched = item.type == "SERIES" && progress != null &&
+                    progress.watchedEpisodes > 0 && !progress.allEpisodesWatched
                 Text(
-                    text = listOfNotNull(item.year?.toString(), item.type).joinToString(" · "),
+                    text = if (seriesPartlyWatched && progress != null) {
+                        stringResource(R.string.label_episodes_watched, progress.watchedEpisodes, progress.totalEpisodes)
+                    } else {
+                        listOfNotNull(item.year?.toString(), mediaTypeLabel(item.type)).joinToString(" · ")
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (focused) Color(0xFFBAE6FD) else MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1606,7 +2103,9 @@ private fun MediaPosterCard(
 @Composable
 private fun ContinueWatchingCard(
     cw: ContinueWatchingItemModel,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    requestFocusOnAppear: Boolean = false,
+    onFocusRestored: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "cwScale")
@@ -1625,6 +2124,7 @@ private fun ContinueWatchingCard(
         shadowElevation = if (focused) 12.dp else 0.dp,
         modifier = Modifier
             .width(260.dp)
+            .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -1638,9 +2138,11 @@ private fun ContinueWatchingCard(
                     .height(146.dp)
                     .background(Color(0xFF0F172A))
             ) {
-                if (!cw.posterUrl.isNullOrBlank()) {
+                // A landscape backdrop fits this 16:9 card; a portrait poster is only the fallback
+                val cwImage = cw.backdropUrl ?: cw.posterUrl
+                if (!cwImage.isNullOrBlank()) {
                     AsyncImage(
-                        model = cw.posterUrl,
+                        model = rememberArtworkUrl(cwImage, 260.dp),
                         contentDescription = cw.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1681,6 +2183,47 @@ private fun ContinueWatchingCard(
             }
         }
     }
+}
+
+@Composable
+private fun mediaTypeLabel(type: String): String = when (type) {
+    "MOVIE" -> stringResource(R.string.type_movie)
+    "SERIES" -> stringResource(R.string.type_series)
+    else -> type
+}
+
+/** Asks the server for artwork no wider than the card shows it, so the box decodes fewer pixels. */
+@Composable
+private fun rememberArtworkUrl(url: String?, width: Dp): String? {
+    val widthPx = with(LocalDensity.current) { width.roundToPx() }
+    return remember(url, widthPx) { url?.let { withArtworkWidth(it, widthPx) } }
+}
+
+internal fun withArtworkWidth(url: String, widthPx: Int): String {
+    if (widthPx <= 0 || !url.contains("/api/v1/artwork/")) return url
+    return url + (if ('?' in url) "&" else "?") + "w=" + widthPx
+}
+
+private fun formatClockTime(ms: Long): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val sec = totalSec % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+    else String.format(Locale.US, "%d:%02d", m, sec)
+}
+
+/** Requests focus once when a card that the user left from (detail screen / player) is shown again. */
+@Composable
+private fun Modifier.restoreFocusOnAppear(enabled: Boolean, onRestored: () -> Unit): Modifier {
+    if (!enabled) return this
+    val requester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(60)
+        runCatching { requester.requestFocus() }
+        onRestored()
+    }
+    return this.focusRequester(requester)
 }
 
 @Composable

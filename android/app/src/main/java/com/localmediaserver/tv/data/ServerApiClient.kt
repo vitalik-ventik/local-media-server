@@ -18,6 +18,20 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
 
+/** Watch progress of an item for this client (present only when the request carried clientId). */
+data class ItemProgressModel(
+    val positionMs: Long,
+    val durationMs: Long,
+    val isCompleted: Boolean,
+    val watchedEpisodes: Int,
+    val totalEpisodes: Int
+) {
+    val isInProgress: Boolean get() = !isCompleted && positionMs > 0
+    val fraction: Float
+        get() = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val allEpisodesWatched: Boolean get() = totalEpisodes > 0 && watchedEpisodes >= totalEpisodes
+}
+
 data class MediaItemModel(
     val id: String,
     val type: String,
@@ -25,7 +39,14 @@ data class MediaItemModel(
     val overview: String,
     val year: Int?,
     val posterUrl: String?,
-    val isAnimation: Boolean
+    val isAnimation: Boolean,
+    val backdropUrl: String? = null,
+    val progress: ItemProgressModel? = null
+)
+
+data class CatalogPage(
+    val items: List<MediaItemModel>,
+    val hasMore: Boolean
 )
 
 data class CastMemberModel(
@@ -102,6 +123,7 @@ data class ContinueWatchingItemModel(
     val type: String,
     val year: Int?,
     val posterUrl: String?,
+    val backdropUrl: String? = null,
     val positionMs: Long,
     val durationMs: Long,
     val seasonNumber: Int?,
@@ -195,20 +217,52 @@ class ServerApiClient(private var baseUrl: String) {
         return res.getJSONObject("client").getString("id")
     }
 
-    private fun appendLang(path: String, lang: String?): String {
-        val clean = lang?.trim()
+    private fun appendQuery(path: String, name: String, value: String?): String {
+        val clean = value?.trim()
         if (clean.isNullOrEmpty()) return path
         val sep = if (path.contains('?')) '&' else '?'
-        return "$path${sep}lang=${Uri.encode(clean)}"
+        return "$path$sep$name=${Uri.encode(clean)}"
     }
 
-    suspend fun fetchCatalog(endpoint: String, lang: String? = null): List<MediaItemModel> {
-        val json = getJson(appendLang(endpoint, lang))
+    private fun appendLang(path: String, lang: String?): String = appendQuery(path, "lang", lang)
+
+    suspend fun fetchCatalog(endpoint: String, lang: String? = null, clientId: String? = null): List<MediaItemModel> {
+        val json = getJson(appendQuery(appendLang(endpoint, lang), "clientId", clientId))
         val arr = json.optJSONArray("items") ?: JSONArray()
         return (0 until arr.length()).map { i -> parseItem(arr.getJSONObject(i)) }
     }
 
+    /** The server pages catalog lists (at most 100 per request); load every page. */
+    /**
+     * Loads items [offset, offset + count) of a paged catalog in requests of at most 100
+     * (the server's cap). `hasMore` is false once the server returned a short page.
+     */
+    suspend fun fetchCatalogRange(
+        endpoint: String,
+        offset: Int,
+        count: Int,
+        lang: String?,
+        clientId: String?
+    ): CatalogPage {
+        val maxPage = 100
+        val all = mutableListOf<MediaItemModel>()
+        var next = offset
+        var hasMore = true
+        while (all.size < count) {
+            val want = minOf(maxPage, count - all.size)
+            val page = fetchCatalog("$endpoint?limit=$want&offset=$next", lang, clientId)
+            all += page
+            next += page.size
+            if (page.size < want) {
+                hasMore = false
+                break
+            }
+        }
+        return CatalogPage(all, hasMore)
+    }
+
     private fun parseItem(o: JSONObject): MediaItemModel {
+        val p = o.optJSONObject("progress")
         return MediaItemModel(
             id = o.getString("id"),
             type = o.getString("type"),
@@ -216,7 +270,17 @@ class ServerApiClient(private var baseUrl: String) {
             overview = o.optString("overview", ""),
             year = if (o.isNull("year")) null else o.optInt("year"),
             posterUrl = absoluteUrl(if (o.isNull("posterUrl")) null else o.optString("posterUrl")),
-            isAnimation = o.optBoolean("is_animation", false)
+            isAnimation = o.optBoolean("is_animation", false),
+            backdropUrl = absoluteUrl(if (o.isNull("backdropUrl")) null else o.optString("backdropUrl")),
+            progress = p?.let {
+                ItemProgressModel(
+                    positionMs = it.optLong("positionMs", 0L),
+                    durationMs = it.optLong("durationMs", 0L),
+                    isCompleted = it.optBoolean("isCompleted", false),
+                    watchedEpisodes = it.optInt("watchedEpisodes", 0),
+                    totalEpisodes = it.optInt("totalEpisodes", 0)
+                )
+            }
         )
     }
 
@@ -256,8 +320,12 @@ class ServerApiClient(private var baseUrl: String) {
         )
     }
 
-    suspend fun getMediaItemDetails(mediaItemId: String, lang: String? = null): MediaDetailsResponse {
-        val json = getJson(appendLang("/api/v1/media-items/$mediaItemId", lang))
+    suspend fun getMediaItemDetails(
+        mediaItemId: String,
+        lang: String? = null,
+        clientId: String? = null
+    ): MediaDetailsResponse {
+        val json = getJson(appendQuery(appendLang("/api/v1/media-items/$mediaItemId", lang), "clientId", clientId))
         val item = parseItem(json.getJSONObject("item"))
         val fArr = json.optJSONArray("files") ?: JSONArray()
         val files = (0 until fArr.length()).map { parseFile(fArr.getJSONObject(it)) }
@@ -313,6 +381,7 @@ class ServerApiClient(private var baseUrl: String) {
                 type = r.getString("type"),
                 year = if (r.isNull("year")) null else r.optInt("year"),
                 posterUrl = absoluteUrl(if (r.isNull("posterUrl")) null else r.optString("posterUrl")),
+                backdropUrl = absoluteUrl(if (r.isNull("backdropUrl")) null else r.optString("backdropUrl")),
                 positionMs = r.optLong("position_ms", 0L),
                 durationMs = r.optLong("duration_ms", 0L),
                 seasonNumber = if (r.isNull("season_number")) null else r.optInt("season_number"),
@@ -412,6 +481,18 @@ class ServerApiClient(private var baseUrl: String) {
         sendJson("POST", "/api/v1/progress/mark-watched", payload)
     }
 
+    /** Keeps the server-side session (and its ffmpeg process) alive, also while paused. */
+    suspend fun heartbeat(sessionId: String, positionMs: Long, state: String) {
+        sendJson(
+            "POST",
+            "/api/v1/playback/sessions/$sessionId/heartbeat",
+            JSONObject().apply {
+                put("positionMs", positionMs)
+                put("state", state)
+            }
+        )
+    }
+
     suspend fun closeSession(sessionId: String) = withContext(Dispatchers.IO) {
         val req = Request.Builder().url("$baseUrl/api/v1/playback/sessions/$sessionId").delete().build()
         runCatching { client.newCall(req).execute().close() }
@@ -438,6 +519,36 @@ class ServerApiClient(private var baseUrl: String) {
             }
         }
         return Triple(audioLang, subLang, preferSdh)
+    }
+
+    /**
+     * Saves a scoped track preference (e.g. SERIES / MOVIE) so the server picks the same
+     * track for the next episode. [titlePattern] must already be a regex-safe pattern.
+     */
+    suspend fun saveTrackPreference(
+        scopeType: String,
+        scopeId: String,
+        streamType: String,
+        preferredLanguages: List<String>,
+        preferSdh: Boolean = false,
+        titlePattern: String? = null,
+        preferredChannels: Int? = null,
+        trackOrdinal: Int? = null
+    ) {
+        sendJson(
+            "PUT",
+            "/api/v1/track-preferences",
+            JSONObject().apply {
+                put("scopeType", scopeType)
+                put("scopeId", scopeId)
+                put("streamType", streamType)
+                put("preferredLanguages", JSONArray(preferredLanguages))
+                put("preferSdh", preferSdh)
+                put("preferredTitlePattern", titlePattern ?: JSONObject.NULL)
+                put("preferredChannels", preferredChannels ?: JSONObject.NULL)
+                put("preferredTrackOrdinal", trackOrdinal ?: JSONObject.NULL)
+            }
+        )
     }
 
     suspend fun saveGlobalTrackPreferences(audioLang: String, subLang: String, preferSdh: Boolean) {

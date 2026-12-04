@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   normalizePathForCompare,
@@ -23,6 +24,8 @@ import { FfmpegManager } from '../server/modules/transcoding/ffmpegManager.ts';
 import { ConfigManager, defaultServerConfig } from '../server/config.ts';
 import { JobManager } from '../server/modules/jobs/jobManager.ts';
 import { TmdbProvider } from '../server/modules/metadata/tmdbProvider.ts';
+import { ArtworkResizer, snapArtworkWidth } from '../server/modules/artwork/artworkResizer.ts';
+import { ArtworkMaintenance, PREWARM_WIDTHS } from '../server/modules/artwork/artworkMaintenance.ts';
 import { createApiRouter } from '../server/routes/api.ts';
 import type { MediaStreamRecord, SubtitleSidecarRecord } from '../server/types.ts';
 
@@ -365,6 +368,69 @@ describe('Semantic track preference matching (TRACK-003..TRACK-006, TRACK-010)',
     const res = resolveTracksForMedia(streams, sidecars, prefs, { seriesId: 'series-1' });
     expect(res.subtitleSelection).toBeNull();
   });
+
+  describe('tracks without a language tag (remembered by title, then position)', () => {
+    // Same layout as a typical series episode: untagged tracks, identical order in every file
+    const untagged: MediaStreamRecord[] = [
+      { ...streams[1], id: 'u-a1', stream_index: 1, language: null, title: 'Дубляж', is_default: 1 },
+      { ...streams[1], id: 'u-a2', stream_index: 2, language: null, title: 'LostFilm [5.1]', is_default: 0 },
+      { ...streams[1], id: 'u-a3', stream_index: 3, language: null, title: null, is_default: 0 },
+      { ...streams[4], id: 'u-s1', stream_index: 4, language: null, title: 'Forced' },
+      { ...streams[4], id: 'u-s2', stream_index: 5, language: null, title: null },
+    ];
+    const seriesPref = (
+      streamType: 'AUDIO' | 'SUBTITLE',
+      extra: Partial<TrackPreferenceInput>,
+    ): TrackPreferenceInput => ({
+      scopeType: 'SERIES',
+      scopeId: 'series-1',
+      streamType,
+      preferredLanguages: [],
+      preferSdh: false,
+      preferForced: false,
+      preferredChannels: null,
+      preferredTitlePattern: null,
+      ...extra,
+    });
+    const ids = { seriesId: 'series-1' };
+
+    it('picks an untagged audio track by its exact title', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTitlePattern: '^\\s*LostFilm \\[5\\.1\\]\\s*$', preferredTrackOrdinal: 0 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(2);
+    });
+
+    it('falls back to the track position when the title does not match', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTitlePattern: '^\\s*Other\\s*$', preferredTrackOrdinal: 2 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(3);
+    });
+
+    it('uses the file default when the position is out of range', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTrackOrdinal: 7 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(1);
+    });
+
+    it('selects an untagged embedded subtitle by position', () => {
+      const prefs = [seriesPref('SUBTITLE', { preferredTrackOrdinal: 1 })];
+      const sel = resolveTracksForMedia(untagged, sidecars, prefs, ids).subtitleSelection;
+      expect(sel?.kind).toBe('EMBEDDED');
+      if (sel?.kind === 'EMBEDDED') expect(sel.stream.stream_index).toBe(5);
+    });
+
+    it('keeps subtitles off when the preference has no language, title or position', () => {
+      const prefs = [seriesPref('SUBTITLE', {})];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).subtitleSelection).toBeNull();
+    });
+
+    it('ignores an invalid stored title pattern instead of throwing', () => {
+      const prefs = [
+        seriesPref('AUDIO', { preferredTitlePattern: '(C++', preferredTrackOrdinal: 1 }),
+        { ...seriesPref('SUBTITLE', { preferredTitlePattern: '[' }), preferredLanguages: ['en'] },
+      ];
+      const res = resolveTracksForMedia(untagged, sidecars, prefs, ids);
+      expect(res.audioStream?.stream_index).toBe(2);
+      expect(res.subtitleSelection).toBeNull(); // no English subtitles in this file
+    });
+  });
 });
 
 describe('Playback decision engine (PLAY-001..PLAY-010)', () => {
@@ -464,6 +530,11 @@ describe('SQLite migrations and backup (NFR-004, 03 §4)', () => {
     expect(tableNames.has('media_files')).toBe(true);
     expect(tableNames.has('playback_sessions')).toBe(true);
     expect(tableNames.has('track_preferences')).toBe(true);
+
+    const prefColumns = dbManager.db.prepare(`PRAGMA table_info(track_preferences)`).all() as Array<{
+      name: string;
+    }>;
+    expect(prefColumns.some((c) => c.name === 'preferred_track_ordinal')).toBe(true);
 
     const backupFile = dbManager.createBackup('unit');
     expect(fs.existsSync(backupFile)).toBe(true);
@@ -783,4 +854,142 @@ describe('Localized metadata descriptions and actor cast caching', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+describe('artwork resizing', () => {
+  it('snaps requested widths to the cached buckets', () => {
+    expect(snapArtworkWidth(100)).toBe(160);
+    expect(snapArtworkWidth(240)).toBe(240);
+    expect(snapArtworkWidth(360)).toBe(480);
+    expect(snapArtworkWidth(5000)).toBe(1280);
+    expect(snapArtworkWidth(0)).toBeNull();
+    expect(snapArtworkWidth(Number.NaN)).toBeNull();
+  });
+
+  const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { windowsHide: true }).status === 0;
+
+  it.skipIf(!hasFfmpeg)('makes a smaller copy once and reuses it', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-artwork-'));
+    try {
+      const source = path.resolve('src/assets/images/poster_orbital_horizon_1796224963924.jpg');
+      const resizer = new ArtworkResizer(() => 'ffmpeg', tmpDir);
+      const [a, b] = await Promise.all([
+        resizer.getResized('asset-1', source, 240),
+        resizer.getResized('asset-1', source, 240),
+      ]);
+      expect(a).toBe(path.join(tmpDir, 'asset-1_w240.jpg'));
+      expect(b).toBe(a);
+      expect(fs.statSync(a!).size).toBeLessThan(fs.statSync(source).size / 5);
+      const firstMtime = fs.statSync(a!).mtimeMs;
+      expect(await resizer.getResized('asset-1', source, 240)).toBe(a);
+      expect(fs.statSync(a!).mtimeMs).toBe(firstMtime);
+      expect(await resizer.getResized('../evil', source, 240)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('artwork maintenance', () => {
+  it('removes only unused artwork, orphan files and stale copies', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-artmaint-'));
+    const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+    try {
+      const db = dbManager.db;
+      const postersDir = path.join(tmpDir, 'artwork', 'posters');
+      const profilesDir = path.join(tmpDir, 'artwork', 'profiles');
+      const resizedDir = path.join(tmpDir, 'artwork', 'resized');
+      for (const d of [postersDir, profilesDir, resizedDir]) fs.mkdirSync(d, { recursive: true });
+
+      const now = Date.now();
+      const old = new Date(now - 3 * 24 * 3600 * 1000).toISOString();
+      const fresh = new Date(now - 60 * 1000).toISOString();
+      const addAsset = (id: string, type: string, dir: string, createdAt: string) => {
+        const file = path.join(dir, `${id}.jpg`);
+        fs.writeFileSync(file, 'x');
+        db.prepare(
+          `INSERT INTO artwork_assets (id, asset_type, local_path, provider, provider_asset_path, created_at)
+           VALUES (?, ?, ?, 'TMDB', ?, ?)`,
+        ).run(id, type, file, `/${id}.jpg`, createdAt);
+        return file;
+      };
+      const usedPoster = addAsset('used-poster', 'POSTER', postersDir, old);
+      const usedProfile = addAsset('used-profile', 'PROFILE', profilesDir, old);
+      const unusedOld = addAsset('unused-old', 'POSTER', postersDir, old);
+      const unusedFresh = addAsset('unused-fresh', 'POSTER', postersDir, fresh);
+
+      db.prepare(
+        `INSERT INTO media_items (id, type, title, original_title, overview, is_animation, genres_json, match_status, manual_lock, poster_asset_id, created_at, updated_at)
+         VALUES ('m1', 'MOVIE', 'Film', 'Film', '', 0, '[]', 'MATCHED', 0, 'used-poster', ?, ?)`,
+      ).run(old, old);
+      db.prepare(
+        `INSERT INTO media_item_localizations (media_item_id, lang, title, overview, cast_json, updated_at)
+         VALUES ('m1', 'ru', 'Фильм', '', ?, ?)`,
+      ).run(JSON.stringify([{ name: 'Actor', profileAssetId: 'used-profile' }]), old);
+
+      const oldTime = new Date(now - 3 * 24 * 3600 * 1000);
+      const orphan = path.join(postersDir, 'orphan.jpg');
+      const orphanNew = path.join(postersDir, 'orphan-new.jpg');
+      fs.writeFileSync(orphan, 'x');
+      fs.utimesSync(orphan, oldTime, oldTime);
+      fs.writeFileSync(orphanNew, 'x');
+      const keepCopy = path.join(resizedDir, 'used-poster_w480.jpg');
+      const goneCopy = path.join(resizedDir, 'unused-old_w480.jpg');
+      const oddWidth = path.join(resizedDir, 'used-poster_w333.jpg');
+      const staleTmp = path.join(resizedDir, 'used-poster_w240.jpg.1.2.tmp.jpg');
+      for (const f of [keepCopy, goneCopy, oddWidth, staleTmp]) fs.writeFileSync(f, 'x');
+      fs.utimesSync(staleTmp, oldTime, oldTime);
+
+      const maintenance = new ArtworkMaintenance(
+        db,
+        new ArtworkResizer(() => 'ffmpeg', resizedDir),
+        [postersDir, profilesDir],
+        resizedDir,
+      );
+      expect([...maintenance.referencedAssetIds()].sort()).toEqual(['used-poster', 'used-profile']);
+
+      const result = maintenance.cleanup(now);
+      expect(result).toEqual({ removedAssets: 1, removedOrphanFiles: 1, removedResizedCopies: 3 });
+      for (const f of [usedPoster, usedProfile, unusedFresh, orphanNew, keepCopy]) expect(fs.existsSync(f)).toBe(true);
+      for (const f of [unusedOld, orphan, goneCopy, oddWidth, staleTmp]) expect(fs.existsSync(f)).toBe(false);
+      const ids = (db.prepare('SELECT id FROM artwork_assets ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
+      expect(ids).toEqual(['unused-fresh', 'used-poster', 'used-profile']);
+
+      // Nothing left to remove on a second pass
+      expect(maintenance.cleanup(now)).toEqual({ removedAssets: 0, removedOrphanFiles: 0, removedResizedCopies: 0 });
+    } finally {
+      dbManager.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(spawnSync('ffmpeg', ['-version'], { windowsHide: true }).status !== 0)(
+    'prewarms the TV sizes of artwork in use only',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-prewarm-'));
+      const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+      try {
+        const db = dbManager.db;
+        const resizedDir = path.join(tmpDir, 'resized');
+        const src = path.resolve('src/assets/images/poster_clockwork_fox_1796224965808.jpg');
+        const ts = new Date().toISOString();
+        for (const id of ['p-used', 'p-unused']) {
+          db.prepare(
+            `INSERT INTO artwork_assets (id, asset_type, local_path, provider, provider_asset_path, created_at)
+             VALUES (?, 'POSTER', ?, 'LOCAL', ?, ?)`,
+          ).run(id, src, `/${id}`, ts);
+        }
+        db.prepare(
+          `INSERT INTO media_items (id, type, title, original_title, overview, is_animation, genres_json, match_status, manual_lock, poster_asset_id, created_at, updated_at)
+           VALUES ('m1', 'MOVIE', 'Film', 'Film', '', 0, '[]', 'MATCHED', 0, 'p-used', ?, ?)`,
+        ).run(ts, ts);
+        const maintenance = new ArtworkMaintenance(db, new ArtworkResizer(() => 'ffmpeg', resizedDir), [], resizedDir);
+        expect(await maintenance.prewarm()).toBe(PREWARM_WIDTHS.POSTER.length);
+        expect(fs.readdirSync(resizedDir).sort()).toEqual(['p-used_w240.jpg', 'p-used_w480.jpg']);
+      } finally {
+        dbManager.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

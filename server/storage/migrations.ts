@@ -257,4 +257,12 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: 'track_preference_ordinal',
+    up: (db) => {
+      // Position of the chosen track among same-type streams; used when the track has no language tag
+      db.exec(`ALTER TABLE track_preferences ADD COLUMN preferred_track_ordinal INTEGER;`);
+    },
+  },
 ];

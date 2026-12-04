@@ -7,11 +7,11 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.runtime.*
 import androidx.core.os.LocaleListCompat
-import androidx.lifecycle.lifecycleScope
 import com.localmediaserver.tv.data.AppPreferences
 import com.localmediaserver.tv.ui.TvApp
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class MainActivity : AppCompatActivity() {
     var activeKeyInterceptor: ((KeyEvent) -> Boolean)? = null
@@ -28,14 +28,14 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = AppPreferences(applicationContext)
 
-        lifecycleScope.launch {
-            val savedLocale = prefs.uiLocaleFlow.first()
-            applyAppLocale(savedLocale)
-        }
+        // Apply the saved UI language before the first frame, so the app never flashes in another language.
+        // A single small DataStore read; done synchronously on purpose.
+        val savedLocale = runBlocking { prefs.uiLocaleFlow.first() }
+        applyAppLocale(savedLocale)
 
         setContent {
             val scope = rememberCoroutineScope()
-            val currentLocale by prefs.uiLocaleFlow.collectAsState(initial = "en")
+            val currentLocale by prefs.uiLocaleFlow.collectAsState(initial = savedLocale)
 
             TvApp(
                 prefs = prefs,

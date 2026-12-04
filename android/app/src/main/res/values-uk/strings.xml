@@ -83,4 +83,30 @@
     <string name="update_no_apk_asset">Реліз знайдено, але APK-файл ще не додано.</string>
     <string name="update_error">Помилка перевірки оновлень: %1$s</string>
     <string name="update_open_settings">Доступне оновлення (Налаштування)</string>
+    <!-- Media types & progress -->
+    <string name="type_movie">Фільм</string>
+    <string name="type_series">Серіал</string>
+    <string name="label_episodes_watched">Переглянуто %1$d з %2$d</string>
+    <string name="btn_resume_from">Продовжити з %1$s</string>
+    <string name="btn_start_over">Спочатку</string>
+    <string name="section_recently_added">Нещодавно додані</string>
+    <string name="search_no_results">За запитом «%1$s» нічого не знайдено.</string>
+    <string name="search_searching">Пошук…</string>
+
+    <!-- Connection & loading -->
+    <string name="loading_connecting">Підключення до %1$s…</string>
+    <string name="server_connecting">Підключення…</string>
+    <string name="server_discover_none">Сервери в цій мережі не знайдено. Введіть адресу вручну.</string>
+    <string name="server_connect_ok">Підключено до %1$s</string>
+    <string name="library_load_error">Не вдалося завантажити частину медіатеки з сервера.</string>
+    <string name="btn_retry">Повторити</string>
+
+    <!-- Player extras -->
+    <string name="up_next_countdown">Наступна серія через %1$d с</string>
+    <string name="btn_play_now">Дивитися зараз</string>
+    <string name="btn_cancel">Скасувати</string>
+    <string name="player_track_n">Доріжка %1$d</string>
+    <string name="player_audio_n">Аудіо №%1$d</string>
+    <string name="update_download_failed">Не вдалося завантажити оновлення</string>
+    <string name="update_install_failed">Не вдалося запустити інсталятор</string>
 </resources>

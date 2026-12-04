@@ -23,6 +23,7 @@ import { resolveTracksForMedia, type TrackPreferenceInput } from '../modules/tra
 import { normalizePathForCompare } from '../modules/scanner/filenameParser.ts';
 import { runFfprobe } from '../modules/media_analysis/ffprobe.ts';
 import { createSampleLibraryAndScan } from '../modules/sample/sampleGenerator.ts';
+import { ArtworkResizer, snapArtworkWidth } from '../modules/artwork/artworkResizer.ts';
 
 export interface ApiDependencies {
   configManager: ConfigManager;
@@ -30,6 +31,8 @@ export interface ApiDependencies {
   jobManager: JobManager;
   ffmpegManager: FfmpegManager;
   tmdbProvider: TmdbProvider;
+  /** Shared with background artwork maintenance; one is made here when not given (tests). */
+  artworkResizer?: ArtworkResizer;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -64,6 +67,7 @@ function getAllTrackPreferences(db: DatabaseSync): TrackPreferenceInput[] {
     preferForced: r.prefer_forced === 1,
     preferredChannels: r.preferred_channels ?? null,
     preferredTitlePattern: r.preferred_title_pattern ?? null,
+    preferredTrackOrdinal: r.preferred_track_ordinal ?? null,
   }));
 }
 
@@ -71,6 +75,12 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   const router = express.Router();
   const { configManager, dbManager, jobManager, ffmpegManager, tmdbProvider } = deps;
   const db = dbManager.db;
+  const artworkResizer =
+    deps.artworkResizer ??
+    new ArtworkResizer(
+      () => configManager.getConfig().ffmpegPath,
+      path.join(configManager.getPaths().cacheDir, 'artwork', 'resized'),
+    );
 
   // Optional Admin PIN guard when configured
   const requireAdmin = (req: Request, _res: Response, next: NextFunction) => {
@@ -537,7 +547,62 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   };
 
   // ==================== Catalog (Movies, Series, Cartoons, Search) ====================
-  const enrichItemRow = (item: any, lang?: SupportedMetaLang, preloadedLoc?: { title?: string; overview?: string } | null) => {
+  /** Optional ?clientId= so catalog responses can carry that client's watch progress. */
+  const getRequestClientId = (req: Request): string | undefined => {
+    const raw = req.query.clientId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+
+  /**
+   * Watch progress of one item for one client: resume position for movies,
+   * watched/total episode counts for series. Null when no client is given.
+   */
+  const buildItemProgress = (item: any, clientId?: string) => {
+    if (!clientId) return null;
+    if (item.type === 'SERIES') {
+      const totals = db
+        .prepare(
+          `SELECT COUNT(DISTINCT e.id) AS total
+           FROM episodes e
+           JOIN media_files mf ON mf.episode_id = e.id AND mf.availability = 'AVAILABLE'
+           WHERE e.series_id = ?`,
+        )
+        .get(item.id) as { total: number } | undefined;
+      const watched = db
+        .prepare(
+          `SELECT COUNT(*) AS watched FROM playback_progress
+           WHERE client_device_id = ? AND media_item_id = ? AND episode_key != '' AND is_completed = 1`,
+        )
+        .get(clientId, item.id) as { watched: number } | undefined;
+      return {
+        positionMs: 0,
+        durationMs: 0,
+        isCompleted: false,
+        watchedEpisodes: watched?.watched || 0,
+        totalEpisodes: totals?.total || 0,
+      };
+    }
+    const row = db
+      .prepare(
+        `SELECT position_ms, duration_ms, is_completed FROM playback_progress
+         WHERE client_device_id = ? AND media_item_id = ? AND episode_key = ''`,
+      )
+      .get(clientId, item.id) as { position_ms: number; duration_ms: number; is_completed: number } | undefined;
+    return {
+      positionMs: row?.position_ms || 0,
+      durationMs: row?.duration_ms || 0,
+      isCompleted: row?.is_completed === 1,
+      watchedEpisodes: 0,
+      totalEpisodes: 0,
+    };
+  };
+
+  const enrichItemRow = (
+    item: any,
+    lang?: SupportedMetaLang,
+    preloadedLoc?: { title?: string; overview?: string } | null,
+    clientId?: string,
+  ) => {
     const fileStats = db
       .prepare(
         `SELECT COUNT(*) as file_count,
@@ -568,6 +633,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       fileCount: fileStats?.file_count || 0,
       availableFileCount: fileStats?.available_count || 0,
       optimizedFileCount: fileStats?.optimized_count || 0,
+      progress: buildItemProgress(item, clientId),
     };
   };
 
@@ -576,9 +642,9 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/catalog/series', (req, res) => {
@@ -586,9 +652,19 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
+  });
+
+  // Recently added items (newest first) for the TV home screen
+  router.get('/catalog/recent', (req, res) => {
+    const lang = getRequestLang(req);
+    const limit = Math.min(100, Number(req.query.limit) || 30);
+    const rows = db
+      .prepare(`SELECT * FROM media_items ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as any[];
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/catalog/cartoons', (req, res) => {
@@ -597,9 +673,9 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     // APP-003: Cartoons aggregates animation content across libraries
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
       .all(limit, offset) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   router.get('/search', (req, res) => {
@@ -620,7 +696,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
          ORDER BY mi.title ASC LIMIT 50`,
       )
       .all(pattern, pattern, pattern, pattern, pattern) as any[];
-    res.json({ items: rows.map((r) => enrichItemRow(r, lang)) });
+    res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
 
   const attachFileDetails = (f: any) => {
@@ -655,7 +731,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         .all(item.id) as any[];
 
       res.json({
-        item: enrichItemRow(item, lang, loc || null),
+        item: enrichItemRow(item, lang, loc || null, getRequestClientId(req)),
         files: files.map(attachFileDetails),
         seasons,
         cast,
@@ -696,16 +772,24 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   });
 
   // ==================== Artwork ====================
-  router.get('/artwork/:assetId', (req, res) => {
+  // ?w=<px> serves a cached downscaled copy (snapped to a fixed set of widths);
+  // without it, or when resizing fails, the original file is sent.
+  router.get('/artwork/:assetId', asyncHandler(async (req, res) => {
+    const assetId = paramStr(req.params.assetId);
     const asset = db
       .prepare('SELECT local_path FROM artwork_assets WHERE id = ?')
-      .get(paramStr(req.params.assetId)) as { local_path: string } | undefined;
+      .get(assetId) as { local_path: string } | undefined;
     if (!asset || !fs.existsSync(asset.local_path)) {
       throw new AppError('NOT_FOUND', 'Artwork asset not found.', 404);
     }
+    let filePath = path.resolve(asset.local_path);
+    const width = req.query.w !== undefined ? snapArtworkWidth(Number(req.query.w)) : null;
+    if (width !== null) {
+      filePath = (await artworkResizer.getResized(assetId, filePath, width)) ?? filePath;
+    }
     res.setHeader('Cache-Control', 'public, max-age=604800');
-    res.sendFile(path.resolve(asset.local_path));
-  });
+    res.sendFile(filePath);
+  }));
 
   // ==================== Admin Media & Metadata Management ====================
   router.get('/admin/media-files', (req, res) => {
@@ -1333,23 +1417,20 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
 
   router.post('/playback/sessions/:sessionId/heartbeat', (req, res) => {
     const sessionId = paramStr(req.params.sessionId);
-    const { positionMs, state } = req.body || {};
+    const { state } = req.body || {};
     const session = db.prepare('SELECT * FROM playback_sessions WHERE id = ?').get(sessionId) as any;
     if (!session) throw new AppError('NOT_FOUND', 'Playback session not found.', 404);
 
     ffmpegManager.touchSession(sessionId);
+    // position_ms is the HLS start offset of the session: clients use it as their timeline base and the
+    // subtitle endpoint uses it to shift WebVTT cues, so a heartbeat must not overwrite it.
+    // The watch position itself is stored through PUT /progress.
     db.prepare(
       `UPDATE playback_sessions
-       SET position_ms = COALESCE(?, position_ms),
-           state = COALESCE(?, state),
+       SET state = COALESCE(?, state),
            last_activity_at = ?
        WHERE id = ?`,
-    ).run(
-      positionMs !== undefined ? Number(positionMs) : null,
-      state || null,
-      new Date().toISOString(),
-      sessionId,
-    );
+    ).run(state || null, new Date().toISOString(), sessionId);
     res.json({ ok: true });
   });
 
@@ -1777,11 +1858,15 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       preferForced = false,
       preferredChannels = null,
       preferredTitlePattern = null,
+      preferredTrackOrdinal = null,
     } = req.body || {};
 
     if (!streamType || !['AUDIO', 'SUBTITLE'].includes(streamType)) {
       throw new AppError('VALIDATION_ERROR', 'streamType must be AUDIO or SUBTITLE.');
     }
+    const ordinalNum = Number(preferredTrackOrdinal);
+    const cleanOrdinal =
+      preferredTrackOrdinal !== null && Number.isInteger(ordinalNum) && ordinalNum >= 0 ? ordinalNum : null;
 
     const validScope: PreferenceScope = ['GLOBAL', 'SERIES', 'MOVIE', 'EPISODE'].includes(scopeType)
       ? scopeType
@@ -1797,7 +1882,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       db.prepare(
         `UPDATE track_preferences
          SET preferred_languages_json = ?, prefer_sdh = ?, prefer_forced = ?,
-             preferred_channels = ?, preferred_title_pattern = ?, updated_at = ?
+             preferred_channels = ?, preferred_title_pattern = ?, preferred_track_ordinal = ?, updated_at = ?
          WHERE id = ?`,
       ).run(
         JSON.stringify(preferredLanguages),
@@ -1805,6 +1890,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         preferForced ? 1 : 0,
         preferredChannels,
         preferredTitlePattern,
+        cleanOrdinal,
         now,
         existing.id,
       );
@@ -1812,8 +1898,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       db.prepare(
         `INSERT INTO track_preferences (
           id, scope_type, scope_id, stream_type, preferred_languages_json,
-          prefer_sdh, prefer_forced, preferred_channels, preferred_title_pattern, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          prefer_sdh, prefer_forced, preferred_channels, preferred_title_pattern, preferred_track_ordinal, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         uuidv4(),
         validScope,
@@ -1824,6 +1910,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         preferForced ? 1 : 0,
         preferredChannels,
         preferredTitlePattern,
+        cleanOrdinal,
         now,
       );
     }

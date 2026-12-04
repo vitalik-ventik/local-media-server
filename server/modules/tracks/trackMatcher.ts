@@ -11,6 +11,37 @@ export interface TrackPreferenceInput {
   preferForced: boolean;
   preferredChannels: number | null;
   preferredTitlePattern: string | null;
+  /** Position among same-type streams (0-based); used only when preferredLanguages is empty. */
+  preferredTrackOrdinal?: number | null;
+}
+
+/** Tests a stored title pattern without letting an invalid regex break track selection. */
+function titleMatches(pattern: string | null, title: string | null | undefined): boolean {
+  if (!pattern || !title) return false;
+  try {
+    return new RegExp(pattern, 'i').test(title);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * For a track without a language tag the preference stores no language, only its title and position.
+ * Picks by title first, then by position, so a series with the same track layout keeps the choice.
+ */
+function pickUnlabeledByTitleOrOrdinal<T extends { title: string | null }>(
+  ordered: T[],
+  pref: TrackPreferenceInput,
+): { item: T; by: 'TITLE' | 'ORDINAL' } | null {
+  if (pref.preferredTitlePattern) {
+    const byTitle = ordered.find((s) => titleMatches(pref.preferredTitlePattern, s.title));
+    if (byTitle) return { item: byTitle, by: 'TITLE' };
+  }
+  const ordinal = pref.preferredTrackOrdinal;
+  if (ordinal !== null && ordinal !== undefined && ordinal >= 0 && ordinal < ordered.length) {
+    return { item: ordered[ordinal], by: 'ORDINAL' };
+  }
+  return null;
 }
 
 export interface TrackSelectionResult {
@@ -74,11 +105,8 @@ export function matchAudioTrack(
           let scoreB = 0;
           if (!a.is_commentary) scoreA += 20;
           if (!b.is_commentary) scoreB += 20;
-          if (pref.preferredTitlePattern) {
-            const re = new RegExp(pref.preferredTitlePattern, 'i');
-            if (a.title && re.test(a.title)) scoreA += 15;
-            if (b.title && re.test(b.title)) scoreB += 15;
-          }
+          if (titleMatches(pref.preferredTitlePattern, a.title)) scoreA += 15;
+          if (titleMatches(pref.preferredTitlePattern, b.title)) scoreB += 15;
           if (pref.preferredChannels) {
             if (a.channels === pref.preferredChannels) scoreA += 10;
             if (b.channels === pref.preferredChannels) scoreB += 10;
@@ -89,6 +117,15 @@ export function matchAudioTrack(
         });
         return { stream: scored[0], reason: `MATCHED_PREFERENCE_${pref.scopeType}_${targetLang}` };
       }
+    }
+  }
+
+  // Preference saved for a track without a language tag: match by title, then by position
+  if (pref && pref.preferredLanguages.length === 0) {
+    const ordered = [...audioStreams].sort((a, b) => a.stream_index - b.stream_index);
+    const picked = pickUnlabeledByTitleOrOrdinal(ordered, pref);
+    if (picked) {
+      return { stream: picked.item, reason: `MATCHED_PREFERENCE_${pref.scopeType}_${picked.by}` };
     }
   }
 
@@ -164,6 +201,26 @@ export function matchSubtitleTrack(
     return { selection: null, reason: 'NO_USABLE_SUBTITLES' };
   }
 
+  // Preference saved for an embedded subtitle without a language tag: match by title, then by position
+  // among all embedded subtitle streams. Without title or position an empty language list means "Off".
+  if (
+    pref &&
+    pref.preferredLanguages.length === 0 &&
+    (pref.preferredTitlePattern || (pref.preferredTrackOrdinal ?? null) !== null)
+  ) {
+    const ordered = streams
+      .filter((s) => s.stream_type === 'SUBTITLE')
+      .sort((a, b) => a.stream_index - b.stream_index);
+    const picked = pickUnlabeledByTitleOrOrdinal(ordered, pref);
+    if (picked && !isPseudoNoSubtitleTitle(picked.item.title)) {
+      return {
+        selection: { kind: 'EMBEDDED', stream: picked.item },
+        reason: `MATCHED_SUBTITLE_${pref.scopeType}_${picked.by}`,
+      };
+    }
+    return { selection: null, reason: 'NO_SUITABLE_SUBTITLE_DISABLED' };
+  }
+
   // TRACK-006: If no preference or preferredLanguages is empty, remain disabled
   if (!pref || pref.preferredLanguages.length === 0) {
     return { selection: null, reason: 'NO_SUBTITLE_PREFERENCE_DISABLED' };
@@ -200,12 +257,8 @@ export function matchSubtitleTrack(
         if (!b.isForced) scoreB += 10;
       }
 
-      if (pref.preferredTitlePattern && a.title) {
-        if (new RegExp(pref.preferredTitlePattern, 'i').test(a.title)) scoreA += 12;
-      }
-      if (pref.preferredTitlePattern && b.title) {
-        if (new RegExp(pref.preferredTitlePattern, 'i').test(b.title)) scoreB += 12;
-      }
+      if (titleMatches(pref.preferredTitlePattern, a.title)) scoreA += 12;
+      if (titleMatches(pref.preferredTitlePattern, b.title)) scoreB += 12;
 
       // Prefer sidecar SRT if tied with embedded
       if (a.kind === 'SIDECAR') scoreA += 4;
