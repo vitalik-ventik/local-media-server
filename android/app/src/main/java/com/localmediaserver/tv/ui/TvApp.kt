@@ -2114,7 +2114,7 @@ private val ISO3_TO_ISO2: Map<String, String> by lazy {
 }
 
 /** "rus" / "ru" / "ger" -> "RU" / "RU" / "DE"; unknown or undetermined -> null. */
-private fun shortLanguage(code: String?): String? {
+internal fun shortLanguage(code: String?): String? {
     val c = code?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "und" } ?: return null
     val two = when {
         c.length == 2 -> c

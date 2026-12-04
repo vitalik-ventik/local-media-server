@@ -124,4 +124,5 @@
         <item quantity="one">%1$d season</item>
         <item quantity="other">%1$d seasons</item>
     </plurals>
+    <string name="player_ends_at">Ends at %1$s</string>
 </resources>

@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
@@ -38,6 +37,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -1188,210 +1188,280 @@ fun PlayerScreen(
             }
         }
 
-        // Top & Bottom TV Remote OSD (auto-hides on Play after timeout; stays visible when Paused)
+        // On-screen controls: title and clock at the top, timeline and buttons at the bottom
+        // over gradients (auto-hides while playing; stays visible when paused).
+        // Remote keys: Left/Right on the timeline seek, OK pauses, Down moves to the buttons.
         AnimatedVisibility(
             visible = showOverlay && !hasError && !upNextActive,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            Column(
+            val displayPos = pendingSeekTargetMs ?: if (isScrubbing) scrubPosMs else currentPosMs
+            val safeDur = durationMs.coerceAtLeast(1L)
+            val progressFraction = (displayPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+            var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    nowMs = System.currentTimeMillis()
+                    delay(10_000)
+                }
+            }
+            val timeFormat = remember { android.text.format.DateFormat.getTimeFormat(context) }
+            val (mainTitle, subTitle) = remember(title) { splitPlayerTitle(title) }
+
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(32.dp),
-                verticalArrangement = Arrangement.SpaceBetween
+                    .pointerInput(Unit) { detectTapGestures { bumpOverlayTimer() } }
             ) {
-                // Top Header Bar
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                        .pointerInput(Unit) { detectTapGestures { bumpOverlayTimer() } }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .height(130.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent)))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(230.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))))
+                )
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 48.dp, top = 27.dp)
+                        .fillMaxWidth(0.62f)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(
-                            onClick = { closeWithSave(forceCompleted = false) },
-                            modifier = Modifier.focusProperties { canFocus = false },
-                            border = BorderStroke(1.dp, Color(0xFF475569)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.btn_back))
-                        }
-                        Spacer(Modifier.width(20.dp))
+                    Text(
+                        text = mainTitle,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (subTitle != null) {
                         Text(
-                            text = title,
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
+                            text = subTitle,
+                            color = Color(0xFFC9D1DC),
+                            style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    session?.let { s ->
+                }
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 48.dp, top = 27.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    Text(
+                        text = timeFormat.format(java.util.Date(nowMs)),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (durationMs > 0) {
+                        val endsAt = nowMs + (durationMs - displayPos).coerceAtLeast(0L)
                         Text(
-                            text = playbackModeLabel(s.selectedMode),
-                            color = Color(0xFF38BDF8),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
+                            text = stringResource(R.string.player_ends_at, timeFormat.format(java.util.Date(endsAt))),
+                            color = Color(0xFFC9D1DC),
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
 
-                // Bottom 2-Row Controls
                 Column(
                     modifier = Modifier
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(16.dp))
-                        .pointerInput(Unit) { detectTapGestures { bumpOverlayTimer() } }
-                        .padding(20.dp)
+                        .padding(start = 48.dp, end = 48.dp, bottom = 27.dp)
                 ) {
-                    // ROW 1: Play/Pause + Timeline Tracker Slider + Time Labels
-                    val displayPos = pendingSeekTargetMs ?: if (isScrubbing) scrubPosMs else currentPosMs
-                    val safeDur = durationMs.coerceAtLeast(1L)
-                    val progressFraction = (displayPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                    // Timeline: holds focus in row 1; the key handler above seeks and pauses
+                    var timelineFocused by remember { mutableStateOf(false) }
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(24.dp)
+                            .focusRequester(playPauseFocusRequester)
+                            .onFocusChanged {
+                                timelineFocused = it.isFocused
+                                if (it.isFocused) {
+                                    focusedRow = 1
+                                    bumpOverlayTimer()
+                                }
+                            }
+                            .focusProperties { down = modeButtonFocusRequester }
+                            .focusable(),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        val trackHeight = if (timelineFocused) 6.dp else 4.dp
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(trackHeight)
+                                .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(3.dp))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progressFraction)
+                                .height(trackHeight)
+                                .background(Color(0xFF38BDF8), RoundedCornerShape(3.dp))
+                        )
+                        if (timelineFocused) {
+                            val thumbX = maxWidth * progressFraction
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = thumbX - 12.dp)
+                                    .size(24.dp)
+                                    .background(Color(0xFF38BDF8).copy(alpha = 0.45f), CircleShape)
+                                    .padding(4.dp)
+                                    .background(Color.White, CircleShape)
+                            )
+                            val pending = pendingSeekTargetMs
+                            if (pending != null) {
+                                val delta = pending - currentPosMs
+                                val sign = if (delta >= 0) "+" else "−"
+                                Text(
+                                    text = "$sign${formatTimeMs(kotlin.math.abs(delta))} · ${formatTimeMs(pending)}",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .offset(
+                                            x = (thumbX - 60.dp).coerceIn(0.dp, (maxWidth - 140.dp).coerceAtLeast(0.dp)),
+                                            y = (-30).dp
+                                        )
+                                        .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        var playFocused by remember { mutableStateOf(false) }
-                        FilledIconButton(
-                            onClick = { togglePlayPause() },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .focusRequester(playPauseFocusRequester)
-                                .onFocusChanged {
-                                    playFocused = it.isFocused
-                                    if (it.isFocused) {
-                                        focusedRow = 1
-                                        bumpOverlayTimer()
-                                    }
-                                }
-                                .focusProperties { down = modeButtonFocusRequester },
-                            shape = CircleShape,
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = if (playFocused) Color(0xFF0284C7) else Color(0xFF1E293B),
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = null
-                            )
-                        }
-
                         Text(
                             text = formatTimeMs(displayPos),
                             color = Color.White,
-                            style = MaterialTheme.typography.labelLarge
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
                         )
-
-                        Slider(
-                            value = progressFraction,
-                            onValueChange = { frac ->
-                                isScrubbing = true
-                                scrubPosMs = (frac * safeDur).toLong()
-                                bumpOverlayTimer()
-                            },
-                            onValueChangeFinished = {
-                                val target = scrubPosMs
-                                isScrubbing = false
-                                seekTo(target)
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusProperties { canFocus = false },
-                            colors = SliderDefaults.colors(
-                                thumbColor = if (focusedRow == 1) Color(0xFF38BDF8) else Color.White,
-                                activeTrackColor = Color(0xFF38BDF8),
-                                inactiveTrackColor = Color(0xFF334155)
-                            )
-                        )
-
                         Text(
-                            text = formatTimeMs(durationMs),
-                            color = Color(0xFF94A3B8),
-                            style = MaterialTheme.typography.labelLarge
+                            text = "−" + formatTimeMs((durationMs - displayPos).coerceAtLeast(0L)),
+                            color = Color(0xFFC9D1DC),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
 
                     Spacer(Modifier.height(12.dp))
 
-                    // ROW 2: Configuration Buttons (Mode, Audio, Subtitles)
+                    // Row 2: track and mode choices, play/pause in the middle, next episode on the right
+                    val toRow2 = {
+                        focusedRow = 2
+                        bumpOverlayTimer()
+                    }
+                    val currentAudio = audioStreams.firstOrNull { it.streamIndex == session?.selectedAudioStreamIndex }
+                    val audioValue = currentAudio?.let { shortAudioLabel(it) } ?: "—"
+                    val subRef = session?.selectedSubtitleRef?.takeIf { it.isNotBlank() }
+                    val subValue = when {
+                        subRef == null -> stringResource(R.string.player_subtitles_off)
+                        subRef.startsWith("stream:") -> embeddedSubs
+                            .firstOrNull { "stream:${it.streamIndex}" == subRef }
+                            ?.let { shortLanguage(it.language) ?: it.title }
+                        subRef.startsWith("sidecar:") -> mediaFile.sidecars
+                            .firstOrNull { "sidecar:${it.id}" == subRef }
+                            ?.let { shortLanguage(it.language) ?: it.fileName }
+                        else -> null
+                    } ?: "✓"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TvConfigButton(
-                            modifier = Modifier
-                                .focusRequester(modeButtonFocusRequester)
-                                .focusProperties { up = playPauseFocusRequester },
-                            onFocused = {
-                                focusedRow = 2
-                                bumpOverlayTimer()
-                            },
-                            onClick = {
-                                activePanel = if (activePanel == "MODE") null else "MODE"
-                                bumpOverlayTimer()
-                            }
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.Settings, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.player_mode))
-                        }
-
-                        TvConfigButton(
-                            modifier = Modifier.focusProperties { up = playPauseFocusRequester },
-                            onFocused = {
-                                focusedRow = 2
-                                bumpOverlayTimer()
-                            },
-                            onClick = {
-                                activePanel = if (activePanel == "AUDIO") null else "AUDIO"
-                                bumpOverlayTimer()
-                            }
-                        ) {
-                            Icon(Icons.Default.VolumeUp, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.player_audio))
-                        }
-
-                        TvConfigButton(
-                            modifier = Modifier.focusProperties { up = playPauseFocusRequester },
-                            onFocused = {
-                                focusedRow = 2
-                                bumpOverlayTimer()
-                            },
-                            onClick = {
-                                activePanel = if (activePanel == "SUB") null else "SUB"
-                                bumpOverlayTimer()
-                            }
-                        ) {
-                            Icon(Icons.Default.ClosedCaption, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.player_subtitles))
-                        }
-
-                        if (hasNextEpisode && onNextEpisode != null) {
-                            Spacer(Modifier.weight(1f))
-                            TvConfigButton(
-                                modifier = Modifier.focusProperties { up = playPauseFocusRequester },
-                                onFocused = {
-                                    focusedRow = 2
+                            PlayerPill(
+                                icon = Icons.Default.VolumeUp,
+                                label = stringResource(R.string.player_audio),
+                                value = audioValue,
+                                modifier = Modifier
+                                    .focusRequester(modeButtonFocusRequester)
+                                    .focusProperties { up = playPauseFocusRequester },
+                                onFocused = toRow2,
+                                onClick = {
+                                    activePanel = if (activePanel == "AUDIO") null else "AUDIO"
                                     bumpOverlayTimer()
-                                },
-                                onClick = { closeWithSave(forceCompleted = true, afterSave = onNextEpisode) }
-                            ) {
-                                Icon(Icons.Default.SkipNext, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.btn_next_episode))
+                                }
+                            )
+                            PlayerPill(
+                                icon = Icons.Default.ClosedCaption,
+                                label = stringResource(R.string.player_subtitles),
+                                value = subValue,
+                                modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                                onFocused = toRow2,
+                                onClick = {
+                                    activePanel = if (activePanel == "SUB") null else "SUB"
+                                    bumpOverlayTimer()
+                                }
+                            )
+                            PlayerPill(
+                                icon = Icons.Default.Settings,
+                                label = stringResource(R.string.player_mode),
+                                value = session?.let { playbackModeLabel(it.selectedMode) } ?: "—",
+                                modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                                onFocused = toRow2,
+                                onClick = {
+                                    activePanel = if (activePanel == "MODE") null else "MODE"
+                                    bumpOverlayTimer()
+                                }
+                            )
+                        }
+
+                        var playFocused by remember { mutableStateOf(false) }
+                        Surface(
+                            onClick = { togglePlayPause() },
+                            shape = CircleShape,
+                            color = if (playFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp)
+                                .size(52.dp)
+                                .focusProperties { up = playPauseFocusRequester }
+                                .onFocusChanged {
+                                    playFocused = it.isFocused
+                                    if (it.isFocused) toRow2()
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = if (playFocused) Color(0xFF0B0F14) else Color.White,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                            if (hasNextEpisode && onNextEpisode != null) {
+                                PlayerPill(
+                                    icon = Icons.Default.SkipNext,
+                                    label = stringResource(R.string.btn_next_episode),
+                                    value = null,
+                                    modifier = Modifier.focusProperties { up = playPauseFocusRequester },
+                                    onFocused = toRow2,
+                                    onClick = { closeWithSave(forceCompleted = true, afterSave = onNextEpisode) }
+                                )
                             }
                         }
                     }
@@ -1562,26 +1632,24 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.65f))
+                    .background(Color.Black.copy(alpha = 0.35f))
                     .pointerInput(Unit) {
                         detectTapGestures {
                             activePanel = null
                             bumpOverlayTimer()
                         }
                     },
-                contentAlignment = Alignment.Center
+                contentAlignment = Alignment.CenterEnd
             ) {
+                // Choices slide in as a panel on the right, so the picture stays visible
                 Surface(
                     modifier = Modifier
-                        .widthIn(min = 380.dp, max = 580.dp)
-                        .heightIn(max = 460.dp)
+                        .fillMaxHeight()
+                        .width(400.dp)
                         .pointerInput(Unit) { detectTapGestures { } },
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFF0F172A),
-                    border = BorderStroke(1.dp, Color(0xFF334155)),
-                    shadowElevation = 24.dp
+                    color = Color(0xFF0B0F14).copy(alpha = 0.96f)
                 ) {
-                    Column(modifier = Modifier.padding(20.dp)) {
+                    Column(modifier = Modifier.padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1749,18 +1817,11 @@ private fun PopupTrackListItem(
             .onFocusChanged { focused = it.isFocused },
         shape = RoundedCornerShape(10.dp),
         color = when {
-            focused -> Color(0xFF1E3A8A)
-            option.selected -> Color(0xFF0F291E)
-            else -> Color(0xFF1E293B)
+            focused -> Color.White
+            option.selected -> Color.White.copy(alpha = 0.10f)
+            else -> Color.Transparent
         },
-        border = BorderStroke(
-            width = if (focused || option.selected) 2.dp else 1.dp,
-            color = when {
-                focused -> Color(0xFF38BDF8)
-                option.selected -> Color(0xFF22C55E)
-                else -> Color(0xFF334155)
-            }
-        )
+        contentColor = if (focused) Color(0xFF0B0F14) else Color.White
     ) {
         Row(
             modifier = Modifier
@@ -1776,13 +1837,17 @@ private fun PopupTrackListItem(
                 Icon(
                     imageVector = if (option.selected) Icons.Default.RadioButtonChecked else Icons.Default.RadioButtonUnchecked,
                     contentDescription = null,
-                    tint = if (option.selected) Color(0xFF4ADE80) else Color(0xFF64748B),
+                    tint = when {
+                        focused -> Color(0xFF0B0F14)
+                        option.selected -> Color(0xFF38BDF8)
+                        else -> Color(0xFF6B7686)
+                    },
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = option.label,
-                    color = Color.White,
+                    color = if (focused) Color(0xFF0B0F14) else Color.White,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
@@ -1794,12 +1859,11 @@ private fun PopupTrackListItem(
                 Spacer(Modifier.width(12.dp))
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = Color(0xFF0F172A),
-                    border = BorderStroke(1.dp, Color(0xFF334155))
+                    color = if (focused) Color(0xFF0B0F14).copy(alpha = 0.08f) else Color.White.copy(alpha = 0.10f)
                 ) {
                     Text(
                         text = option.badge,
-                        color = Color(0xFF94A3B8),
+                        color = if (focused) Color(0xFF334155) else Color(0xFFAEB7C4),
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
@@ -1817,28 +1881,71 @@ private fun PopupTrackListItem(
     }
 }
 
+/** Button of the player's bottom row: icon, name and current value; solid white when focused. */
 @Composable
-private fun TvConfigButton(
-    modifier: Modifier = Modifier,
+private fun PlayerPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    value: String?,
     onFocused: () -> Unit,
     onClick: () -> Unit,
-    content: @Composable RowScope.() -> Unit
+    modifier: Modifier = Modifier
 ) {
     var focused by remember { mutableStateOf(false) }
-    Button(
+    Surface(
         onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        contentColor = if (focused) Color(0xFF0B0F14) else Color.White,
         modifier = modifier
+            .height(36.dp)
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onFocused()
-            },
-        border = if (focused) BorderStroke(2.dp, Color(0xFF38BDF8)) else null,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (focused) Color(0xFF1E3A8A) else Color(0xFF1E293B),
-            contentColor = Color.White
-        ),
-        content = content
-    )
+            }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 14.dp)
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+            // The name shows while focused; at rest the icon and value are enough
+            if (focused || value == null) {
+                Spacer(Modifier.width(6.dp))
+                Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            if (value != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (focused) Color(0xFF334155) else Color(0xFFAEB7C4),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 140.dp)
+                )
+            }
+        }
+    }
+}
+
+/** "Series · S1E3 Episode" -> ("Series", "S1E3 Episode"); a movie title stays whole. */
+private fun splitPlayerTitle(title: String): Pair<String, String?> {
+    val i = title.indexOf(" · ")
+    return if (i > 0) title.substring(0, i) to title.substring(i + 3).trim().ifEmpty { null } else title to null
+}
+
+/** "RU 5.1" from the track's language and channel count. */
+private fun shortAudioLabel(stream: MediaStreamModel): String {
+    val channels = when (stream.channels) {
+        null -> null
+        1 -> "1.0"
+        2 -> "2.0"
+        6 -> "5.1"
+        8 -> "7.1"
+        else -> "${stream.channels}ch"
+    }
+    return listOfNotNull(shortLanguage(stream.language) ?: stream.title, channels).joinToString(" ").ifEmpty { "#${stream.streamIndex}" }
 }
 
 private fun formatTimeMs(ms: Long): String {

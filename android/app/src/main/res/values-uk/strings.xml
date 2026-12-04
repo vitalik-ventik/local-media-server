@@ -126,4 +126,5 @@
         <item quantity="many">%1$d сезонів</item>
         <item quantity="other">%1$d сезону</item>
     </plurals>
+    <string name="player_ends_at">Закінчиться о %1$s</string>
 </resources>
