@@ -10,6 +10,7 @@ import { JobManager } from './server/modules/jobs/jobManager.ts';
 import { createApiRouter } from './server/routes/api.ts';
 import { ArtworkResizer } from './server/modules/artwork/artworkResizer.ts';
 import { ArtworkMaintenance } from './server/modules/artwork/artworkMaintenance.ts';
+import { LibraryEnricher } from './server/modules/metadata/libraryEnricher.ts';
 import { AppError } from './server/types.ts';
 
 async function bootstrap() {
@@ -48,13 +49,24 @@ async function bootstrap() {
   const artworkMaintenance = new ArtworkMaintenance(
     dbManager.db,
     artworkResizer,
-    [paths.postersDir, paths.backdropsDir, path.join(path.dirname(paths.postersDir), 'profiles')],
+    [
+      paths.postersDir,
+      paths.backdropsDir,
+      path.join(path.dirname(paths.postersDir), 'profiles'),
+      tmdbProvider.getStillsDir(),
+    ],
     resizedArtworkDir,
   );
   artworkMaintenance.start();
   // New artwork arrives with scans and metadata refreshes: make its TV-sized copies then
+  const libraryEnricher = new LibraryEnricher(dbManager.db, tmdbProvider, () => configManager.getConfig().uiLanguage);
   jobManager.onJobFinished((jobType) => {
     if (jobType === 'SCAN' || jobType === 'METADATA') artworkMaintenance.schedulePrewarm();
+    // After a scan, fetch what TMDB knows about new items and episodes in the background,
+    // so a TV opening them for the first time finds everything cached
+    if (jobType === 'SCAN' && tmdbProvider.isConfigured()) {
+      jobManager.startMetadataRefresh(libraryEnricher, 'MISSING');
+    }
   });
 
   const app = express();
@@ -70,6 +82,7 @@ async function bootstrap() {
       ffmpegManager,
       tmdbProvider,
       artworkResizer,
+      libraryEnricher,
     }),
   );
 

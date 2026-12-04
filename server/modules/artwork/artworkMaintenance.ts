@@ -6,13 +6,15 @@ import { ARTWORK_WIDTH_BUCKETS, type ArtworkResizer } from './artworkResizer.ts'
 
 /**
  * Widths made ahead of time, per asset type. They are the buckets the TV app asks for
- * on a 1080p box at the default density (2 px per dp): poster cards 180 dp -> 480,
- * series/detail posters 112 dp -> 240, cast 92–114 dp -> 240, 16:9 cards 260 dp -> 780.
+ * on a 1080p box at the default density (2 px per dp): poster cards 120 dp -> 240,
+ * detail posters 112–170 dp -> 240/480, cast 92–114 dp -> 240, Continue Watching
+ * stills 208 dp -> 480, the home backdrop 640 dp -> 1280, episode stills 196 dp -> 480.
  * Any other width is still made on the first request.
  */
 export const PREWARM_WIDTHS: Record<string, readonly number[]> = {
   POSTER: [240, 480],
-  BACKDROP: [780],
+  BACKDROP: [480, 1280],
+  STILL: [480],
   PROFILE: [240],
 };
 
@@ -88,7 +90,7 @@ export class ArtworkMaintenance {
     this.afterJobTimer.unref();
   }
 
-  /** Ids of every artwork asset some item, season or cast entry still points to. */
+  /** Ids of every artwork asset some item, season, episode or cast entry still points to. */
   referencedAssetIds(): Set<string> {
     const ids = new Set<string>();
     const add = (v: unknown) => {
@@ -105,6 +107,10 @@ export class ArtworkMaintenance {
       poster_asset_id: string | null;
     }>;
     for (const r of seasons) add(r.poster_asset_id);
+    const episodes = this.db.prepare('SELECT still_asset_id FROM episodes').all() as Array<{
+      still_asset_id: string | null;
+    }>;
+    for (const r of episodes) add(r.still_asset_id);
     const locs = this.db.prepare('SELECT cast_json FROM media_item_localizations').all() as Array<{
       cast_json: string | null;
     }>;

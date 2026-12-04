@@ -24,6 +24,7 @@ import { normalizePathForCompare } from '../modules/scanner/filenameParser.ts';
 import { runFfprobe } from '../modules/media_analysis/ffprobe.ts';
 import { createSampleLibraryAndScan } from '../modules/sample/sampleGenerator.ts';
 import { ArtworkResizer, snapArtworkWidth } from '../modules/artwork/artworkResizer.ts';
+import { LibraryEnricher, type MetadataRefreshMode } from '../modules/metadata/libraryEnricher.ts';
 
 export interface ApiDependencies {
   configManager: ConfigManager;
@@ -33,6 +34,8 @@ export interface ApiDependencies {
   tmdbProvider: TmdbProvider;
   /** Shared with background artwork maintenance; one is made here when not given (tests). */
   artworkResizer?: ArtworkResizer;
+  /** Shared with the metadata refresh job; one is made here when not given (tests). */
+  libraryEnricher?: LibraryEnricher;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -81,6 +84,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       () => configManager.getConfig().ffmpegPath,
       path.join(configManager.getPaths().cacheDir, 'artwork', 'resized'),
     );
+  const libraryEnricher =
+    deps.libraryEnricher ?? new LibraryEnricher(db, tmdbProvider, () => configManager.getConfig().uiLanguage);
 
   // Optional Admin PIN guard when configured
   const requireAdmin = (req: Request, _res: Response, next: NextFunction) => {
@@ -389,6 +394,24 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     res.status(202).json({ jobId, status: 'QUEUED' });
   });
 
+  // Fill in (mode "missing") or refresh (mode "all") TMDB metadata and artwork for the whole library,
+  // so clients find everything cached on first open
+  router.post('/admin/metadata/refresh', requireAdmin, (req, res) => {
+    if (!tmdbProvider.isConfigured()) {
+      throw new AppError('METADATA_PROVIDER_ERROR', 'TMDB API key is not configured.', 400);
+    }
+    const body = req.body || {};
+    const rawMode = String(body.mode || 'missing').toUpperCase();
+    if (rawMode !== 'MISSING' && rawMode !== 'ALL') {
+      throw new AppError('VALIDATION_ERROR', 'mode must be "missing" or "all".', 400);
+    }
+    const langs = Array.isArray(body.langs)
+      ? [...new Set(body.langs.map((l: unknown) => normalizeMetaLang(String(l))))] as SupportedMetaLang[]
+      : undefined;
+    const jobId = jobManager.startMetadataRefresh(libraryEnricher, rawMode as MetadataRefreshMode, langs);
+    res.status(202).json({ jobId, status: 'QUEUED' });
+  });
+
   router.get('/admin/jobs', (req, res) => {
     const typeFilter = req.query.type ? String(req.query.type) : null;
     const jobs = typeFilter
@@ -461,88 +484,27 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   };
 
   const ensureLocalizedItemAndCast = async (item: any, lang: SupportedMetaLang) => {
-    let workingItem = item;
-    let loc = db
-      .prepare('SELECT * FROM media_item_localizations WHERE media_item_id = ? AND lang = ?')
-      .get(workingItem.id, lang) as
-      | { title: string; overview: string; cast_json: string }
-      | undefined;
-
-    // Best-effort match if TMDB key was added after initial library scan
-    if (!workingItem.tmdb_id && !workingItem.manual_lock && tmdbProvider.isConfigured()) {
-      const hits = await tmdbProvider.search(workingItem.title, workingItem.type, workingItem.year, lang);
-      if (hits.length > 0 && hits[0].tmdbId) {
-        const hit = hits[0];
-        const newPosterId = workingItem.poster_asset_id
-          ? null
-          : await tmdbProvider.cacheArtwork(db, 'POSTER', hit.posterPath);
-        const newBackdropId = workingItem.backdrop_asset_id
-          ? null
-          : await tmdbProvider.cacheArtwork(db, 'BACKDROP', hit.backdropPath);
-        db.prepare(
-          `UPDATE media_items
-           SET tmdb_id = ?,
-               poster_asset_id = COALESCE(poster_asset_id, ?),
-               backdrop_asset_id = COALESCE(backdrop_asset_id, ?),
-               match_status = 'MATCHED',
-               updated_at = ?
-           WHERE id = ?`,
-        ).run(hit.tmdbId, newPosterId, newBackdropId, new Date().toISOString(), workingItem.id);
-        workingItem = db.prepare('SELECT * FROM media_items WHERE id = ?').get(workingItem.id) as any;
-      }
-    }
-
-    if (!loc && workingItem.tmdb_id && tmdbProvider.isConfigured()) {
-      const details = await tmdbProvider.getDetails(Number(workingItem.tmdb_id), workingItem.type, lang);
-      if (details) {
-        let resolvedOverview = details.overview?.trim() || '';
-        if (!resolvedOverview && lang !== 'en') {
-          const enDetails = await tmdbProvider.getDetails(Number(workingItem.tmdb_id), workingItem.type, 'en');
-          resolvedOverview = enDetails?.overview?.trim() || workingItem.overview || '';
-        }
-        const resolvedTitle = details.title?.trim() || workingItem.title;
-
-        const storedCast: Array<{
-          tmdbPersonId: number;
-          name: string;
-          character: string | null;
-          profileAssetId: string | null;
-        }> = [];
-        for (const member of (details.cast || []).slice(0, 12)) {
-          const profileAssetId = member.profilePath
-            ? await tmdbProvider.cacheArtwork(db, 'PROFILE', member.profilePath)
-            : null;
-          storedCast.push({
-            tmdbPersonId: member.tmdbPersonId,
-            name: member.name,
-            character: member.character,
-            profileAssetId,
-          });
-        }
-
-        const now = new Date().toISOString();
-        db.prepare(
-          `INSERT INTO media_item_localizations (media_item_id, lang, title, overview, cast_json, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(media_item_id, lang) DO UPDATE SET
-             title = excluded.title,
-             overview = excluded.overview,
-             cast_json = excluded.cast_json,
-             updated_at = excluded.updated_at`,
-        ).run(workingItem.id, lang, resolvedTitle, resolvedOverview, JSON.stringify(storedCast), now);
-
-        loc = {
-          title: resolvedTitle,
-          overview: resolvedOverview,
-          cast_json: JSON.stringify(storedCast),
-        };
-      }
-    }
-
+    const { item: workingItem, loc } = await libraryEnricher.ensureItem(item, lang);
     return {
       item: workingItem,
       loc,
       cast: mapCastForResponse(loc?.cast_json),
+    };
+  };
+
+  /** Episode row as clients get it: name and description in [lang] when TMDB has them, and its still. */
+  const localizeEpisode = <T extends { id: string; title: string; overview?: string; still_asset_id?: string | null }>(
+    ep: T,
+    lang: SupportedMetaLang,
+  ) => {
+    const loc = db
+      .prepare('SELECT title, overview FROM episode_localizations WHERE episode_id = ? AND lang = ?')
+      .get(ep.id, lang) as { title: string; overview: string } | undefined;
+    return {
+      ...ep,
+      title: loc?.title?.trim() ? loc.title : ep.title,
+      overview: loc?.overview?.trim() ? loc.overview : ep.overview || '',
+      stillUrl: ep.still_asset_id ? `/api/v1/artwork/${ep.still_asset_id}` : null,
     };
   };
 
@@ -748,6 +710,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
 
   router.get('/seasons/:seasonId/episodes', (req, res) => {
     const clientId = req.query.clientId ? String(req.query.clientId) : null;
+    const lang = getRequestLang(req);
     const episodes = db
       .prepare('SELECT * FROM episodes WHERE season_id = ? ORDER BY episode_number ASC')
       .all(paramStr(req.params.seasonId)) as any[];
@@ -762,7 +725,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
             .get(clientId, ep.id) as any)
         : null;
       return {
-        ...ep,
+        ...localizeEpisode(ep, lang),
         files: files.map(attachFileDetails),
         progress: progress || null,
       };
@@ -1807,7 +1770,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
           duration_ms: ep.duration_ms || Math.round((bestFile.duration_seconds || 0) * 1000),
           season_number: ep.season_number,
           episode_number: ep.episode_number,
-          episode_title: ep.title,
+          episode_title: localizeEpisode(ep, lang).title,
           is_up_next: resolved.isUpNext,
           last_watched_at: row.last_watched_at,
           file: bestFile,
@@ -1840,7 +1803,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const seriesId = paramStr(req.params.seriesId);
     const clientId = req.query.clientId ? String(req.query.clientId) : null;
     const resolved = resolveSeriesResumeTarget(seriesId, clientId);
-    res.json({ nextEpisode: resolved ? resolved.episode : null });
+    res.json({ nextEpisode: resolved ? localizeEpisode(resolved.episode, getRequestLang(req)) : null });
   });
 
   // ==================== Track Preferences ====================

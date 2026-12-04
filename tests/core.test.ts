@@ -26,6 +26,7 @@ import { JobManager } from '../server/modules/jobs/jobManager.ts';
 import { TmdbProvider } from '../server/modules/metadata/tmdbProvider.ts';
 import { ArtworkResizer, snapArtworkWidth } from '../server/modules/artwork/artworkResizer.ts';
 import { ArtworkMaintenance, PREWARM_WIDTHS } from '../server/modules/artwork/artworkMaintenance.ts';
+import { LibraryEnricher } from '../server/modules/metadata/libraryEnricher.ts';
 import { createApiRouter } from '../server/routes/api.ts';
 import type { MediaStreamRecord, SubtitleSidecarRecord } from '../server/types.ts';
 
@@ -992,4 +993,107 @@ describe('artwork maintenance', () => {
       }
     },
   );
+});
+
+describe('library metadata refresh', () => {
+  /** Stand-in for TmdbProvider: answers from memory and counts downloads. */
+  const makeFakeTmdb = (stillsDir: string) => {
+    const calls = { getSeason: 0, downloads: [] as string[] };
+    const fake = {
+      isConfigured: () => true,
+      search: async () => [],
+      getDetails: async () => ({
+        title: 'Северная станция',
+        overview: 'Описание',
+        posterPath: '/poster.jpg',
+        backdropPath: '/backdrop.jpg',
+        cast: [],
+      }),
+      getSeason: async (_tv: number, season: number) => {
+        calls.getSeason++;
+        if (season !== 1) return null;
+        return {
+          seasonNumber: 1,
+          name: 'Сезон 1',
+          overview: '',
+          posterPath: null,
+          episodes: [
+            { episodeNumber: 1, name: 'Прибытие', overview: 'Начало', stillPath: '/e1.jpg', airDate: '2022-01-01' },
+            { episodeNumber: 2, name: 'Серия 2', overview: '', stillPath: null, airDate: null },
+          ],
+        };
+      },
+      cacheArtwork: async (db: any, type: string, providerPath: string | null) => {
+        if (!providerPath) return null;
+        const existing = db
+          .prepare('SELECT id, local_path FROM artwork_assets WHERE provider_asset_path = ?')
+          .get(providerPath) as { id: string; local_path: string } | undefined;
+        if (existing && fs.existsSync(existing.local_path)) return existing.id;
+        calls.downloads.push(providerPath);
+        const localPath = path.join(stillsDir, providerPath.slice(1));
+        fs.mkdirSync(stillsDir, { recursive: true });
+        fs.writeFileSync(localPath, 'img');
+        const id = existing?.id ?? `a${providerPath.replace(/\W/g, '')}`;
+        if (!existing) {
+          db.prepare(
+            `INSERT INTO artwork_assets (id, asset_type, local_path, provider, provider_asset_path, created_at)
+             VALUES (?, ?, ?, 'TMDB', ?, ?)`,
+          ).run(id, type, localPath, providerPath, new Date().toISOString());
+        }
+        return id;
+      },
+    };
+    return { fake: fake as unknown as TmdbProvider, calls };
+  };
+
+  it('fills episode stills and names, keeps file names over generic ones, and restores lost files', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-enrich-'));
+    const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+    try {
+      const db = dbManager.db;
+      const ts = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO media_items (id, type, title, original_title, overview, is_animation, genres_json, match_status, manual_lock, tmdb_id, created_at, updated_at)
+         VALUES ('s1', 'SERIES', 'North Station', 'North Station', '', 0, '[]', 'MATCHED', 0, 42, ?, ?)`,
+      ).run(ts, ts);
+      db.prepare(`INSERT INTO seasons (id, series_id, season_number, name, overview) VALUES ('se1', 's1', 1, 'Season 1', '')`).run();
+      const addEp = db.prepare(
+        `INSERT INTO episodes (id, series_id, season_id, episode_number, title, overview) VALUES (?, 's1', 'se1', ?, ?, '')`,
+      );
+      addEp.run('e1', 1, 'Episode 1');
+      addEp.run('e2', 2, 'The Quiet');
+
+      const { fake, calls } = makeFakeTmdb(path.join(tmpDir, 'stills'));
+      const enricher = new LibraryEnricher(db, fake, () => 'ru');
+      const result = await enricher.refreshLibrary({ mode: 'MISSING' });
+      expect(result).toEqual({ items: 1, failedItems: 0, languages: ['ru'] });
+
+      const e1 = db.prepare('SELECT still_asset_id, air_date FROM episodes WHERE id = ?').get('e1') as any;
+      expect(e1.still_asset_id).toBe('ae1jpg');
+      expect(e1.air_date).toBe('2022-01-01');
+      const locs = db
+        .prepare('SELECT episode_id, title, overview FROM episode_localizations ORDER BY episode_id')
+        .all() as any[];
+      // "Серия 2" is TMDB's placeholder: stored empty so the file's name is shown
+      expect(locs.map((l) => ({ ...l }))).toEqual([
+        { episode_id: 'e1', title: 'Прибытие', overview: 'Начало' },
+        { episode_id: 'e2', title: '', overview: '' },
+      ]);
+      expect(calls.downloads.sort()).toEqual(['/backdrop.jpg', '/e1.jpg', '/poster.jpg']);
+
+      // Nothing missing: a second pass downloads nothing
+      calls.downloads = [];
+      await enricher.refreshLibrary({ mode: 'MISSING' });
+      expect(calls.downloads).toEqual([]);
+
+      // A still deleted from disk comes back under the same record
+      fs.rmSync(path.join(tmpDir, 'stills', 'e1.jpg'));
+      await enricher.refreshLibrary({ mode: 'MISSING' });
+      expect(calls.downloads).toEqual(['/e1.jpg']);
+      expect(fs.existsSync(path.join(tmpDir, 'stills', 'e1.jpg'))).toBe(true);
+    } finally {
+      dbManager.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

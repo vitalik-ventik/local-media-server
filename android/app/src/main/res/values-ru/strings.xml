@@ -109,4 +109,22 @@
     <string name="player_audio_n">Аудио №%1$d</string>
     <string name="update_download_failed">Не удалось скачать обновление</string>
     <string name="update_install_failed">Не удалось запустить установщик</string>
+    <string name="label_time_left_hm">Осталось %1$d ч %2$d мин</string>
+    <string name="label_time_left_m">Осталось %1$d мин</string>
+    <string name="label_up_next">Далее: %1$s</string>
+    <string name="label_watched_of">Просмотрено %1$d из %2$d</string>
+    <string name="label_subtitles_chip">Субтитры %1$s</string>
+    <string name="label_minutes">%1$d мин</string>
+    <string name="btn_more_info">Подробнее</string>
+    <string name="btn_less_info">Свернуть</string>
+    <string name="label_mark_episode_watched">Отметить E%1$d просмотренной</string>
+    <string name="label_mark_episode_unwatched">Снять отметку с E%1$d</string>
+    <string name="label_episode_short">S%1$d E%2$d</string>
+    <plurals name="label_seasons_count">
+        <item quantity="one">%1$d сезон</item>
+        <item quantity="few">%1$d сезона</item>
+        <item quantity="many">%1$d сезонов</item>
+        <item quantity="other">%1$d сезона</item>
+    </plurals>
+    <string name="player_ends_at">Закончится в %1$s</string>
 </resources>
