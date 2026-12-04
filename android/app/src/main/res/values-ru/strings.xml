@@ -109,4 +109,7 @@
     <string name="player_audio_n">Аудио №%1$d</string>
     <string name="update_download_failed">Не удалось скачать обновление</string>
     <string name="update_install_failed">Не удалось запустить установщик</string>
+    <string name="label_time_left_hm">Осталось %1$d ч %2$d мин</string>
+    <string name="label_time_left_m">Осталось %1$d мин</string>
+    <string name="label_up_next">Далее: %1$s</string>
 </resources>

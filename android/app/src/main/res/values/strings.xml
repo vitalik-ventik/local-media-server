@@ -109,4 +109,7 @@
     <string name="player_audio_n">Audio #%1$d</string>
     <string name="update_download_failed">Download failed</string>
     <string name="update_install_failed">Could not start the installer</string>
+    <string name="label_time_left_hm">%1$d h %2$d min left</string>
+    <string name="label_time_left_m">%1$d min left</string>
+    <string name="label_up_next">Next: %1$s</string>
 </resources>

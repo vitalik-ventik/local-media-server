@@ -63,6 +63,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.memory.MemoryCache
+import coil.request.ImageRequest
 import com.localmediaserver.tv.BuildConfig
 import com.localmediaserver.tv.R
 import com.localmediaserver.tv.data.*
@@ -75,8 +77,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -163,6 +167,18 @@ fun TvApp(
 
         // Scroll positions live here so they survive the detail screen and the player
         val homeListState = rememberLazyListState()
+        // Home hero: the card in focus, shown once focus rests on it (read only by the home screen)
+        val homeHeroFocused = remember { mutableStateOf<HomeHero?>(null) }
+        val homeHero = remember { mutableStateOf<HomeHero?>(null) }
+        LaunchedEffect(Unit) {
+            snapshotFlow { homeHeroFocused.value }
+                .filterNotNull()
+                .collectLatest { next ->
+                    // Scrolling along a row passes many cards: only the one focus stops on loads its backdrop
+                    if (homeHero.value != null) delay(HERO_SETTLE_MS)
+                    homeHero.value = next
+                }
+        }
         val continueRowState = rememberLazyListState()
         val recentRowState = rememberLazyListState()
         val moviesGridState = rememberLazyGridState()
@@ -390,6 +406,7 @@ fun TvApp(
                     }
                     val availRelease = (updateResult as? UpdateCheckResult.UpdateAvailable)?.release
                     Box(modifier = Modifier.fillMaxSize()) {
+                if (activeTab == TvTab.HOME) HomeBackdrop(homeHero)
                 // Content sits right of the collapsed rail, inside the TV-safe area;
                 // lists add FOCUS_ROOM themselves so focused cards are never cut off
                 Box(
@@ -404,6 +421,8 @@ fun TvApp(
                             recentlyAdded = recentlyAdded,
                             isLoading = libraryLoading,
                             hasError = libraryError,
+                            hero = homeHero,
+                            onHeroFocus = { homeHeroFocused.value = it },
                             listState = homeListState,
                             continueRowState = continueRowState,
                             recentRowState = recentRowState,
@@ -554,6 +573,8 @@ fun TvApp(
 }
 
 private const val SEARCH_DEBOUNCE_MS = 350L
+private const val HERO_SETTLE_MS = 250L
+private val CW_WIDTH = 208.dp
 
 // TV-safe area: televisions may crop the picture edges (overscan), so text and focusable
 // items stay inside these margins of a 960x540 dp screen.
@@ -944,12 +965,111 @@ private fun SideRailItem(
     }
 }
 
+/** What the home hero shows: the card focus rests on. */
+private data class HomeHero(
+    val key: String,
+    val overline: String,
+    val title: String,
+    val description: String,
+    val backdropUrl: String?
+)
+
+/**
+ * Backdrop of the home hero, top right, fading into the background to the left and bottom.
+ * While a new backdrop loads, the previous one stays on screen instead of a blank area.
+ */
+@Composable
+private fun HomeBackdrop(hero: State<HomeHero?>) {
+    val url = rememberArtworkUrl(hero.value?.backdropUrl, 640.dp) ?: return
+    val context = LocalContext.current
+    var shownKey by remember { mutableStateOf<MemoryCache.Key?>(null) }
+    val request = remember(url) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .placeholderMemoryCacheKey(shownKey)
+            .build()
+    }
+    val background = MaterialTheme.colorScheme.background
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.75f)
+                .aspectRatio(16f / 9f)
+        ) {
+            AsyncImage(
+                model = request,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                onSuccess = { shownKey = it.result.memoryCacheKey },
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0f to background,
+                            0.27f to background.copy(alpha = 0.85f),
+                            0.67f to background.copy(alpha = 0f)
+                        )
+                    )
+                    .background(
+                        Brush.verticalGradient(
+                            0.55f to background.copy(alpha = 0f),
+                            1f to background
+                        )
+                    )
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeHeroText(hero: State<HomeHero?>) {
+    val h = hero.value
+    Column(
+        modifier = Modifier
+            .padding(start = FOCUS_ROOM, top = FOCUS_ROOM)
+            .width(440.dp)
+            .height(140.dp)
+    ) {
+        if (h == null) return@Column
+        Text(
+            text = h.overline.uppercase(),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = h.title,
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (h.description.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = h.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color(0xFFB4BDC9),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @Composable
 private fun HomeTabContent(
     continueWatching: List<ContinueWatchingItemModel>,
     recentlyAdded: List<MediaItemModel>,
     isLoading: Boolean,
     hasError: Boolean,
+    hero: State<HomeHero?>,
+    onHeroFocus: (HomeHero) -> Unit,
     listState: LazyListState,
     continueRowState: LazyListState,
     recentRowState: LazyListState,
@@ -959,10 +1079,45 @@ private fun HomeTabContent(
     onStartPlayback: (ActivePlaybackRequest, focusKey: String) -> Unit,
     onRefresh: () -> Unit
 ) {
+    val movieLabel = stringResource(R.string.type_movie)
+    val seriesLabel = stringResource(R.string.type_series)
+    val typeLabel = { type: String ->
+        when (type) {
+            "MOVIE" -> movieLabel
+            "SERIES" -> seriesLabel
+            else -> type
+        }
+    }
+    val cwSubtitles = continueWatching.associate { it.key() to continueWatchingSubtitle(it) }
+    fun heroOfItem(item: MediaItemModel) = HomeHero(
+        key = "item:${item.id}",
+        overline = listOfNotNull(typeLabel(item.type), item.year?.toString()).joinToString(" · "),
+        title = item.title,
+        description = item.overview,
+        backdropUrl = item.backdropUrl
+    )
+    fun heroOfCw(cw: ContinueWatchingItemModel) = HomeHero(
+        key = "cw:${cw.key()}",
+        overline = listOfNotNull(typeLabel(cw.type), cw.year?.toString()).joinToString(" · "),
+        title = cw.title,
+        description = cwSubtitles[cw.key()].orEmpty(),
+        backdropUrl = cw.backdropUrl
+    )
+    // Before anything is focused the hero shows the first card
+    LaunchedEffect(continueWatching, recentlyAdded) {
+        if (hero.value == null) {
+            (continueWatching.firstOrNull()?.let(::heroOfCw) ?: recentlyAdded.firstOrNull()?.let(::heroOfItem))
+                ?.let(onHeroFocus)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+    HomeHeroText(hero)
     LazyColumn(
         state = listState,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(top = FOCUS_ROOM, bottom = SAFE_BOTTOM)
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        contentPadding = PaddingValues(bottom = SAFE_BOTTOM),
+        modifier = Modifier.weight(1f).fillMaxWidth()
     ) {
         if (hasError) {
             item(key = "library-error") {
@@ -974,23 +1129,20 @@ private fun HomeTabContent(
 
         if (continueWatching.isNotEmpty()) {
             item(key = "continue-watching") {
-                Text(
-                    text = stringResource(R.string.section_continue_watching),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = FOCUS_ROOM)
-                )
+                HomeRowTitle(stringResource(R.string.section_continue_watching))
                 LazyRow(
                     state = continueRowState,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(FOCUS_ROOM + 4.dp)
                 ) {
-                    items(continueWatching, key = { "${it.mediaItemId}:${it.episodeId ?: ""}" }) { cw ->
+                    items(continueWatching, key = { it.key() }) { cw ->
                         val focusKey = "cw:${cw.mediaItemId}"
                         ContinueWatchingCard(
                             cw = cw,
+                            subtitle = cwSubtitles[cw.key()].orEmpty(),
                             requestFocusOnAppear = restoreFocusKey == focusKey,
                             onFocusRestored = onFocusRestored,
+                            onFocused = { onHeroFocus(heroOfCw(cw)) },
                             onClick = {
                                 val cwFile = cw.file
                                 if (cwFile != null) {
@@ -1022,15 +1174,11 @@ private fun HomeTabContent(
 
         item(key = "recent-header") {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = FOCUS_ROOM),
+                modifier = Modifier.fillMaxWidth().padding(end = FOCUS_ROOM),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = stringResource(R.string.section_recently_added),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
+                HomeRowTitle(stringResource(R.string.section_recently_added))
                 FocusableActionButton(
                     onClick = onRefresh,
                     containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -1051,22 +1199,22 @@ private fun HomeTabContent(
         if (recentlyAdded.isEmpty()) {
             item(key = "recent-empty") {
                 Box(Modifier.padding(horizontal = FOCUS_ROOM)) {
-                if (isLoading) {
-                    CircularProgressIndicator()
-                } else {
-                    Text(
-                        text = stringResource(R.string.empty_catalog),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                }
+                    if (isLoading) {
+                        CircularProgressIndicator()
+                    } else {
+                        Text(
+                            text = stringResource(R.string.empty_catalog),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
                 }
             }
         } else {
             item(key = "recent-row") {
                 LazyRow(
                     state = recentRowState,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(FOCUS_ROOM + 4.dp)
                 ) {
                     items(recentlyAdded, key = { it.id }) { item ->
@@ -1076,6 +1224,7 @@ private fun HomeTabContent(
                             modifier = Modifier.width(POSTER_WIDTH),
                             requestFocusOnAppear = restoreFocusKey == focusKey,
                             onFocusRestored = onFocusRestored,
+                            onFocused = { onHeroFocus(heroOfItem(item)) },
                             onClick = { onSelectMedia(item.id, focusKey) }
                         )
                     }
@@ -1083,6 +1232,35 @@ private fun HomeTabContent(
             }
         }
     }
+    }
+}
+
+@Composable
+private fun HomeRowTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(start = FOCUS_ROOM)
+    )
+}
+
+private fun ContinueWatchingItemModel.key() = "$mediaItemId:${episodeId ?: ""}"
+
+/** "S1E3 · 24 min left", "Next: S2E1" or "1 h 52 min left". */
+@Composable
+private fun continueWatchingSubtitle(cw: ContinueWatchingItemModel): String {
+    val episode = if (cw.seasonNumber != null && cw.episodeNumber != null) "S${cw.seasonNumber} E${cw.episodeNumber}" else null
+    if (cw.isUpNext) {
+        return if (episode != null) stringResource(R.string.label_up_next, episode) else stringResource(R.string.btn_continue)
+    }
+    val leftMin = ((cw.durationMs - cw.positionMs) / 60_000L).toInt()
+    val left = when {
+        cw.durationMs <= 0 || leftMin < 1 -> null
+        leftMin >= 60 -> stringResource(R.string.label_time_left_hm, leftMin / 60, leftMin % 60)
+        else -> stringResource(R.string.label_time_left_m, leftMin)
+    }
+    return listOfNotNull(episode, left).joinToString(" · ").ifEmpty { stringResource(R.string.btn_resume) }
 }
 
 @Composable
@@ -2197,7 +2375,8 @@ private fun MediaPosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     requestFocusOnAppear: Boolean = false,
-    onFocusRestored: () -> Unit = {}
+    onFocusRestored: () -> Unit = {},
+    onFocused: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) FOCUS_SCALE else 1f, label = "posterScale")
@@ -2217,7 +2396,10 @@ private fun MediaPosterCard(
                     scaleX = scale
                     scaleY = scale
                 }
-                .onFocusChanged { focused = it.isFocused }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (!item.posterUrl.isNullOrBlank()) {
@@ -2280,10 +2462,13 @@ private fun MediaPosterCard(
     }
 }
 
+/** 16:9 still with progress, title and what is left underneath; grows and gets the frame like a poster. */
 @Composable
 private fun ContinueWatchingCard(
     cw: ContinueWatchingItemModel,
+    subtitle: String,
     onClick: () -> Unit,
+    onFocused: () -> Unit = {},
     requestFocusOnAppear: Boolean = false,
     onFocusRestored: () -> Unit = {}
 ) {
@@ -2293,74 +2478,71 @@ private fun ContinueWatchingCard(
         (cw.positionMs.toFloat() / cw.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = if (focused) Color(0xFF1E293B) else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = if (focused) FOCUS_FRAME else 1.dp,
-            color = if (focused) Color.White else Color(0xFF283548)
-        ),
-        modifier = Modifier
-            .width(260.dp)
-            .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .onFocusChanged { focused = it.isFocused }
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(146.dp)
-                    .background(Color(0xFF0F172A))
-            ) {
+    Column(modifier = Modifier.width(CW_WIDTH)) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF1A212C),
+            border = if (focused) BorderStroke(FOCUS_FRAME, Color.White) else null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .restoreFocusOnAppear(requestFocusOnAppear, onFocusRestored)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
                 // A landscape backdrop fits this 16:9 card; a portrait poster is only the fallback
                 val cwImage = cw.backdropUrl ?: cw.posterUrl
                 if (!cwImage.isNullOrBlank()) {
                     AsyncImage(
-                        model = rememberArtworkUrl(cwImage, 260.dp),
+                        model = rememberArtworkUrl(cwImage, CW_WIDTH),
                         contentDescription = cw.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-            }
-            LinearProgressIndicator(
-                progress = { progressFraction },
-                modifier = Modifier.fillMaxWidth().height(4.dp)
-            )
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = cw.title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
-                )
-                val actionLabel = if (cw.isUpNext) {
-                    stringResource(R.string.btn_continue)
-                } else {
-                    stringResource(R.string.btn_resume)
+                if (!cw.isUpNext && progressFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(8.dp)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(2.dp))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progressFraction)
+                                .background(Color.White, RoundedCornerShape(2.dp))
+                        )
+                    }
                 }
-                val subtitle = if (cw.seasonNumber != null && cw.episodeNumber != null) {
-                    "$actionLabel · S${cw.seasonNumber}E${cw.episodeNumber} ${cw.episodeTitle ?: ""}".trim()
-                } else {
-                    actionLabel
-                }
-                Text(
-                    text = subtitle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    color = if (focused) Color(0xFFBAE6FD) else MaterialTheme.colorScheme.primary
-                )
             }
         }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = cw.title,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = subtitle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
