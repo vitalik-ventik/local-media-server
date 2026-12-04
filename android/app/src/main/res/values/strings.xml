@@ -112,4 +112,16 @@
     <string name="label_time_left_hm">%1$d h %2$d min left</string>
     <string name="label_time_left_m">%1$d min left</string>
     <string name="label_up_next">Next: %1$s</string>
+    <string name="label_watched_of">Watched %1$d of %2$d</string>
+    <string name="label_subtitles_chip">Subtitles %1$s</string>
+    <string name="label_minutes">%1$d min</string>
+    <string name="btn_more_info">More info</string>
+    <string name="btn_less_info">Less</string>
+    <string name="label_mark_episode_watched">Mark E%1$d watched</string>
+    <string name="label_mark_episode_unwatched">Mark E%1$d unwatched</string>
+    <string name="label_episode_short">S%1$d E%2$d</string>
+    <plurals name="label_seasons_count">
+        <item quantity="one">%1$d season</item>
+        <item quantity="other">%1$d seasons</item>
+    </plurals>
 </resources>

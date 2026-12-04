@@ -112,4 +112,18 @@
     <string name="label_time_left_hm">Залишилось %1$d год %2$d хв</string>
     <string name="label_time_left_m">Залишилось %1$d хв</string>
     <string name="label_up_next">Далі: %1$s</string>
+    <string name="label_watched_of">Переглянуто %1$d з %2$d</string>
+    <string name="label_subtitles_chip">Субтитри %1$s</string>
+    <string name="label_minutes">%1$d хв</string>
+    <string name="btn_more_info">Детальніше</string>
+    <string name="btn_less_info">Згорнути</string>
+    <string name="label_mark_episode_watched">Позначити E%1$d переглянутою</string>
+    <string name="label_mark_episode_unwatched">Зняти позначку з E%1$d</string>
+    <string name="label_episode_short">S%1$d E%2$d</string>
+    <plurals name="label_seasons_count">
+        <item quantity="one">%1$d сезон</item>
+        <item quantity="few">%1$d сезони</item>
+        <item quantity="many">%1$d сезонів</item>
+        <item quantity="other">%1$d сезону</item>
+    </plurals>
 </resources>

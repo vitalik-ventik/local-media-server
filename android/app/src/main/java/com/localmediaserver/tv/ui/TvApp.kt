@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -24,12 +25,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -575,6 +577,7 @@ fun TvApp(
 private const val SEARCH_DEBOUNCE_MS = 350L
 private const val HERO_SETTLE_MS = 250L
 private val CW_WIDTH = 208.dp
+private val EPISODE_WIDTH = 196.dp
 
 // TV-safe area: televisions may crop the picture edges (overscan), so text and focusable
 // items stay inside these margins of a 960x540 dp screen.
@@ -980,12 +983,21 @@ private data class HomeHero(
  */
 @Composable
 private fun HomeBackdrop(hero: State<HomeHero?>) {
-    val url = rememberArtworkUrl(hero.value?.backdropUrl, 640.dp) ?: return
+    HeroBackdrop(url = hero.value?.backdropUrl, widthFraction = 0.75f)
+}
+
+/**
+ * A backdrop at the top right covering [widthFraction] of the screen width, fading into the
+ * background to the left and bottom. While a new one loads the previous stays on screen.
+ */
+@Composable
+private fun HeroBackdrop(url: String?, widthFraction: Float) {
+    val sizedUrl = rememberArtworkUrl(url, 640.dp) ?: return
     val context = LocalContext.current
     var shownKey by remember { mutableStateOf<MemoryCache.Key?>(null) }
-    val request = remember(url) {
+    val request = remember(sizedUrl) {
         ImageRequest.Builder(context)
-            .data(url)
+            .data(sizedUrl)
             .placeholderMemoryCacheKey(shownKey)
             .build()
     }
@@ -993,7 +1005,7 @@ private fun HomeBackdrop(hero: State<HomeHero?>) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(0.75f)
+                .fillMaxWidth(widthFraction)
                 .aspectRatio(16f / 9f)
         ) {
             AsyncImage(
@@ -1423,6 +1435,7 @@ private fun SearchTabContent(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun MediaDetailScreen(
     api: ServerApiClient,
@@ -1524,229 +1537,274 @@ private fun MediaDetailScreen(
         return
     }
 
-    val hasMoviePlayButton = currentItem.type == "MOVIE" && files.isNotEmpty()
+    val isSeries = seasons.isNotEmpty()
+    val playableEpisodes = remember(episodes) {
+        episodes.mapNotNull { ep ->
+            ep.files.firstOrNull { it.availability == "AVAILABLE" }?.let { ep to it }
+        }
+    }
     val nextEp = nextEpisode
-    val hasSeriesNextEpButton = currentItem.type == "SERIES" && nextEp != null && nextEp.files.isNotEmpty()
-    val firstPlayableEpId = episodes.firstOrNull { ep -> ep.files.any { it.availability == "AVAILABLE" } }?.id
-    val isSeriesLayout = seasons.isNotEmpty()
-    val episodesListState = rememberLazyListState()
+    val nextEpFile = nextEp?.files?.firstOrNull { it.availability == "AVAILABLE" }
+    val chosenFile = files.firstOrNull { it.id == selectedFileId } ?: files.firstOrNull()
+    val episodesRowState = rememberLazyListState()
+    var overviewExpanded by remember(mediaItemId) { mutableStateOf(false) }
+    var overviewOverflows by remember(mediaItemId) { mutableStateOf(false) }
+    var actionHint by remember { mutableStateOf<String?>(null) }
+    var focusedEpisodeId by remember(mediaItemId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(selectedSeasonId) {
-        if (episodes.isNotEmpty()) {
-            runCatching { episodesListState.scrollToItem(0) }
+    // A season's episodes open at the one to watch next, or at the start
+    LaunchedEffect(playableEpisodes) {
+        if (playableEpisodes.isEmpty()) return@LaunchedEffect
+        val idx = playableEpisodes.indexOfFirst { it.first.id == nextEpisode?.id }.coerceAtLeast(0)
+        runCatching { episodesRowState.scrollToItem(idx) }
+    }
+
+    fun playEpisode(ep: EpisodeModel, epFile: MediaFileModel) {
+        onStartPlayback(
+            ActivePlaybackRequest(
+                mediaItemId = currentItem.id,
+                episodeId = ep.id,
+                file = epFile,
+                title = "${currentItem.title} · S${ep.seasonNumber}E${ep.episodeNumber} ${ep.title}".trim(),
+                initialPositionMs = if (ep.isCompleted) 0L else ep.positionMs,
+                seriesTitle = currentItem.title
+            )
+        )
+    }
+
+    fun playMovie(file: MediaFileModel, fromMs: Long) {
+        onStartPlayback(
+            ActivePlaybackRequest(
+                mediaItemId = currentItem.id,
+                episodeId = null,
+                file = file,
+                title = currentItem.title,
+                initialPositionMs = fromMs
+            )
+        )
+    }
+
+    // Overline: "SERIES · 2022 · 2 SEASONS"
+    val overline = listOfNotNull(
+        mediaTypeLabel(currentItem.type),
+        currentItem.year?.toString(),
+        if (isSeries) pluralStringResource(R.plurals.label_seasons_count, seasons.size, seasons.size) else null
+    ).joinToString(" · ")
+
+    // Chips: audio and subtitle languages of what Play would start, and series progress
+    val chipFile = if (isSeries) nextEpFile ?: playableEpisodes.firstOrNull()?.second else chosenFile
+    val chips = buildList {
+        if (chipFile != null) {
+            val audio = chipFile.streams
+                .filter { it.streamType.equals("AUDIO", ignoreCase = true) }
+                .mapNotNull { shortLanguage(it.language) }
+                .distinct()
+            if (audio.isNotEmpty()) add(audio.take(4).joinToString(" · "))
+            val subs = (chipFile.streams.filter { it.streamType.equals("SUBTITLE", ignoreCase = true) }.map { it.language } +
+                chipFile.sidecars.map { it.language })
+                .mapNotNull { shortLanguage(it) }
+                .distinct()
+            if (subs.isNotEmpty()) add(stringResource(R.string.label_subtitles_chip, subs.take(3).joinToString(", ")))
+        }
+        val p = currentItem.progress
+        if (isSeries && p != null && p.totalEpisodes > 0 && p.watchedEpisodes > 0) {
+            add(stringResource(R.string.label_watched_of, p.watchedEpisodes, p.totalEpisodes))
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 48.dp, end = SAFE_END, top = 24.dp, bottom = 24.dp)
-    ) {
-        // Pinned Top Section: Hero Poster, Metadata, Primary CTA & Back button
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
-            verticalAlignment = Alignment.Top
+    Box(modifier = Modifier.fillMaxSize()) {
+        HeroBackdrop(url = currentItem.backdropUrl, widthFraction = 0.67f)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 48.dp - FOCUS_ROOM,
+                end = SAFE_END - FOCUS_ROOM,
+                top = SAFE_TOP - FOCUS_ROOM,
+                bottom = SAFE_BOTTOM
+            ),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .width(if (isSeriesLayout) 112.dp else 170.dp)
-                    .height(if (isSeriesLayout) 158.dp else 240.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-            ) {
-                if (!currentItem.posterUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = rememberArtworkUrl(currentItem.posterUrl, if (isSeriesLayout) 112.dp else 170.dp),
-                        contentDescription = currentItem.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top
+            item(key = "header") {
+                Column(
+                    modifier = Modifier
+                        .padding(start = FOCUS_ROOM, top = FOCUS_ROOM)
+                        .widthIn(max = 500.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            text = currentItem.title,
-                            style = if (isSeriesLayout) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        currentItem.year?.let { y ->
-                            Text(
-                                text = "$y · ${mediaTypeLabel(currentItem.type)}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    FocusableActionButton(
-                        onClick = onBack,
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.focusProperties { canFocus = initialFocusAssigned }
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_back))
-                    }
-                }
-
-                if (currentItem.overview.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
                     Text(
-                        text = currentItem.overview,
-                        style = if (isSeriesLayout) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = if (isSeriesLayout) 2 else 4,
+                        text = overline.uppercase(),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = currentItem.title,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                }
-
-                Spacer(Modifier.height(if (isSeriesLayout) 10.dp else 14.dp))
-
-                // Movie Version Selector & Play button
-                if (hasMoviePlayButton) {
-                    if (files.size > 1) {
+                    if (chips.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            chips.forEach { DetailChip(it) }
+                        }
+                    }
+                    if (currentItem.overview.isNotBlank()) {
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            text = stringResource(R.string.label_version),
-                            style = MaterialTheme.typography.labelLarge
+                            text = currentItem.overview,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color(0xFFB4BDC9),
+                            maxLines = if (overviewExpanded) Int.MAX_VALUE else 3,
+                            overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { if (!overviewExpanded) overviewOverflows = it.hasVisualOverflow }
                         )
-                        Spacer(Modifier.height(8.dp))
+                    }
+
+                    // Movie version choice (original / optimized)
+                    if (!isSeries && files.size > 1) {
+                        Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             files.forEach { f ->
-                                val isOpt = f.fileKind == "OPTIMIZED"
                                 FocusableTabButton(
                                     selected = selectedFileId == f.id,
-                                    label = if (isOpt) stringResource(R.string.label_optimized)
+                                    label = if (f.fileKind == "OPTIMIZED") stringResource(R.string.label_optimized)
                                     else stringResource(R.string.label_original),
                                     onClick = { selectedFileId = f.id }
                                 )
                             }
                         }
-                        Spacer(Modifier.height(14.dp))
                     }
 
-                    val chosenFile = files.firstOrNull { it.id == selectedFileId } ?: files.first()
-                    val movieProgress = currentItem.progress
-                    val resumeAtMs = movieProgress?.takeIf { it.isInProgress }?.positionMs ?: 0L
-                    fun playMovie(fromMs: Long) {
-                        onStartPlayback(
-                            ActivePlaybackRequest(
-                                mediaItemId = currentItem.id,
-                                episodeId = null,
-                                file = chosenFile,
-                                title = currentItem.title,
-                                initialPositionMs = fromMs
-                            )
-                        )
-                    }
-                    if (resumeAtMs > 0) {
-                        LinearProgressIndicator(
-                            progress = { movieProgress?.fraction ?: 0f },
-                            modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().height(4.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                    }
+                    Spacer(Modifier.height(16.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FocusableActionButton(
-                            modifier = Modifier.focusRequester(primaryActionFocusRequester),
-                            onClick = { playMovie(resumeAtMs) }
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                if (resumeAtMs > 0) stringResource(R.string.btn_resume_from, formatClockTime(resumeAtMs))
-                                else stringResource(R.string.btn_play)
+                        val primaryModifier = Modifier.focusRequester(primaryActionFocusRequester)
+                        if (isSeries) {
+                            val target = if (nextEp != null && nextEpFile != null) nextEp to nextEpFile else playableEpisodes.firstOrNull()
+                            if (target != null) {
+                                val (ep, epFile) = target
+                                val episodeLabel = stringResource(R.string.label_episode_short, ep.seasonNumber, ep.episodeNumber)
+                                val inProgress = ep.positionMs > 0 && !ep.isCompleted
+                                val left = if (inProgress) timeLeftText(epFile, ep.positionMs) else null
+                                PrimaryPillButton(
+                                    text = listOfNotNull(
+                                        "${stringResource(if (inProgress) R.string.btn_resume else R.string.btn_play)} $episodeLabel",
+                                        left
+                                    ).joinToString(" · "),
+                                    onClick = { playEpisode(ep, epFile) },
+                                    modifier = primaryModifier
+                                )
+                                if (clientId != null && nextEp != null && nextEpFile != null) {
+                                    RoundIconButton(
+                                        icon = Icons.Default.Check,
+                                        label = stringResource(R.string.label_mark_episode_watched, nextEp.episodeNumber),
+                                        onHint = { actionHint = it },
+                                        onClick = {
+                                            scope.launch {
+                                                runCatching { api.markWatched(clientId, currentItem.id, nextEp.id, true) }
+                                                reloadSeriesProgress(selectedSeasonId)
+                                                onProgressChanged()
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        } else if (chosenFile != null) {
+                            val movieProgress = currentItem.progress
+                            val resumeAtMs = movieProgress?.takeIf { it.isInProgress }?.positionMs ?: 0L
+                            PrimaryPillButton(
+                                text = if (resumeAtMs > 0) stringResource(R.string.btn_resume_from, formatClockTime(resumeAtMs))
+                                else stringResource(R.string.btn_play),
+                                onClick = { playMovie(chosenFile, resumeAtMs) },
+                                modifier = primaryModifier
+                            )
+                            if (resumeAtMs > 0) {
+                                RoundIconButton(
+                                    icon = Icons.Default.Replay,
+                                    label = stringResource(R.string.btn_start_over),
+                                    onHint = { actionHint = it },
+                                    onClick = { playMovie(chosenFile, 0L) }
+                                )
+                            }
+                            if (clientId != null) {
+                                val watched = movieProgress?.isCompleted == true
+                                RoundIconButton(
+                                    icon = if (watched) Icons.Default.CheckCircle else Icons.Default.Check,
+                                    label = stringResource(if (watched) R.string.btn_watched else R.string.btn_mark_watched),
+                                    tint = if (watched) Color(0xFF4ADE80) else null,
+                                    onHint = { actionHint = it },
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { api.markWatched(clientId, currentItem.id, null, !watched) }
+                                            reloadMovieProgress()
+                                            onProgressChanged()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        if (overviewOverflows || overviewExpanded) {
+                            RoundIconButton(
+                                icon = Icons.Default.Info,
+                                label = stringResource(if (overviewExpanded) R.string.btn_less_info else R.string.btn_more_info),
+                                onHint = { actionHint = it },
+                                onClick = { overviewExpanded = !overviewExpanded }
                             )
                         }
-                        if (resumeAtMs > 0) {
-                            FocusableActionButton(
-                                onClick = { playMovie(0L) },
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant
-                            ) {
-                                Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(stringResource(R.string.btn_start_over))
-                            }
-                        }
-                        if (clientId != null) {
-                            val watched = movieProgress?.isCompleted == true
-                            FocusableActionButton(
-                                onClick = {
-                                    scope.launch {
-                                        runCatching { api.markWatched(clientId, currentItem.id, null, !watched) }
-                                        reloadMovieProgress()
-                                        onProgressChanged()
-                                    }
-                                },
-                                containerColor = if (watched) Color(0xFF065F46) else MaterialTheme.colorScheme.surfaceVariant
-                            ) {
-                                Icon(
-                                    imageVector = if (watched) Icons.Default.CheckCircle else Icons.Default.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    if (watched) stringResource(R.string.btn_watched)
-                                    else stringResource(R.string.btn_mark_watched)
-                                )
-                            }
+                    }
+                    // Names the focused round button: icons alone are easy to misread on a TV
+                    Text(
+                        text = actionHint.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 6.dp).height(18.dp)
+                    )
+                }
+            }
+
+            if (isSeries) {
+                item(key = "seasons") {
+                    SeasonTabs(
+                        seasons = seasons,
+                        selectedSeasonId = selectedSeasonId,
+                        onSelect = { selectedSeasonId = it }
+                    )
+                }
+                item(key = "episodes") {
+                    LazyRow(
+                        state = episodesRowState,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(FOCUS_ROOM + 4.dp)
+                    ) {
+                        items(playableEpisodes, key = { it.first.id }) { (ep, epFile) ->
+                            EpisodeCard(
+                                episode = ep,
+                                file = epFile,
+                                onFocused = { focusedEpisodeId = ep.id },
+                                onClick = { playEpisode(ep, epFile) }
+                            )
                         }
                     }
                 }
-
-                // Series Next Episode Action
-                if (hasSeriesNextEpButton && nextEp != null) {
-                    val epFile = nextEp.files.firstOrNull { it.availability == "AVAILABLE" }
-                    if (epFile != null) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FocusableActionButton(
-                                modifier = Modifier.focusRequester(primaryActionFocusRequester),
-                                onClick = {
-                                    onStartPlayback(
-                                        ActivePlaybackRequest(
-                                            mediaItemId = currentItem.id,
-                                            episodeId = nextEp.id,
-                                            file = epFile,
-                                            title = "${currentItem.title} · S${nextEp.seasonNumber}E${nextEp.episodeNumber} ${nextEp.title}".trim(),
-                                            initialPositionMs = if (nextEp.isCompleted) 0L else nextEp.positionMs,
-                                            seriesTitle = currentItem.title
-                                        )
-                                    )
-                                }
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    if (nextEp.positionMs > 0 && !nextEp.isCompleted) {
-                                        "${stringResource(R.string.btn_resume)}: S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
-                                    } else {
-                                        "${stringResource(R.string.btn_next_episode)}: S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
-                                    }
-                                )
-                            }
-
-                            if (clientId != null) {
+                if (clientId != null) {
+                    // Acts on the episode focus last rested on in the row above
+                    val markTarget = playableEpisodes.firstOrNull { it.first.id == focusedEpisodeId }?.first
+                        ?: playableEpisodes.firstOrNull { it.first.id == nextEp?.id }?.first
+                        ?: playableEpisodes.firstOrNull()?.first
+                    if (markTarget != null) {
+                        item(key = "mark-episode") {
+                            Box(Modifier.padding(start = FOCUS_ROOM)) {
                                 FocusableActionButton(
                                     onClick = {
                                         scope.launch {
                                             runCatching {
-                                                api.markWatched(clientId, currentItem.id, nextEp.id, true)
+                                                api.markWatched(clientId, currentItem.id, markTarget.id, !markTarget.isCompleted)
                                             }
                                             reloadSeriesProgress(selectedSeasonId)
                                             onProgressChanged()
@@ -1754,158 +1812,40 @@ private fun MediaDetailScreen(
                                     },
                                     containerColor = MaterialTheme.colorScheme.surfaceVariant
                                 ) {
-                                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.btn_mark_watched))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Middle Section: Seasons & Independently Scrollable Episodes List with visible scrollbar
-        if (isSeriesLayout) {
-            Spacer(Modifier.height(12.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                itemsIndexed(seasons) { idx, s ->
-                    val attachSeasonFocus = !hasMoviePlayButton &&
-                        !hasSeriesNextEpButton &&
-                        firstPlayableEpId == null &&
-                        idx == 0
-                    FocusableTabButton(
-                        selected = selectedSeasonId == s.id,
-                        label = stringResource(R.string.label_season_n, s.seasonNumber),
-                        modifier = if (attachSeasonFocus) Modifier.focusRequester(primaryActionFocusRequester) else Modifier,
-                        onClick = { selectedSeasonId = s.id }
-                    )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                val playableEpisodes = remember(episodes) {
-                    episodes.mapNotNull { ep ->
-                        val epFile = ep.files.firstOrNull { it.availability == "AVAILABLE" } ?: return@mapNotNull null
-                        ep to epFile
-                    }
-                }
-                LazyColumn(
-                    state = episodesListState,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(end = 16.dp)
-                ) {
-                    items(playableEpisodes, key = { it.first.id }) { (ep, epFile) ->
-                        val attachEpFocus = !hasMoviePlayButton &&
-                            !hasSeriesNextEpButton &&
-                            ep.id == firstPlayableEpId
-                        val epPct = epFile.durationSeconds
-                            ?.takeIf { it > 0 && ep.positionMs > 0 && !ep.isCompleted }
-                            ?.let { durSec -> ((ep.positionMs / (durSec * 1000.0)) * 100).toInt().coerceIn(1, 99) }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            FocusableActionButton(
-                                onClick = {
-                                    onStartPlayback(
-                                        ActivePlaybackRequest(
-                                            mediaItemId = currentItem.id,
-                                            episodeId = ep.id,
-                                            file = epFile,
-                                            title = "${currentItem.title} · S${ep.seasonNumber}E${ep.episodeNumber} ${ep.title}".trim(),
-                                            initialPositionMs = if (ep.isCompleted) 0L else ep.positionMs,
-                                            seriesTitle = currentItem.title
-                                        )
-                                    )
-                                },
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .then(if (attachEpFocus) Modifier.focusRequester(primaryActionFocusRequester) else Modifier)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.label_episode_n, ep.episodeNumber, ep.title),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    Spacer(Modifier.width(12.dp))
-                                    Text(
-                                        text = when {
-                                            ep.isCompleted -> "✓ ${stringResource(R.string.btn_watched)}"
-                                            ep.positionMs > 0 && epPct != null -> "${stringResource(R.string.btn_resume)} · $epPct%"
-                                            ep.positionMs > 0 -> stringResource(R.string.btn_resume)
-                                            else -> stringResource(R.string.btn_play)
-                                        },
-                                        color = if (ep.isCompleted) Color(0xFF4ADE80) else MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-
-                            if (clientId != null) {
-                                FocusableActionButton(
-                                    onClick = {
-                                        scope.launch {
-                                            runCatching {
-                                                api.markWatched(clientId, currentItem.id, ep.id, !ep.isCompleted)
-                                            }
-                                            reloadSeriesProgress(selectedSeasonId)
-                                            onProgressChanged()
-                                        }
-                                    },
-                                    containerColor = if (ep.isCompleted) Color(0xFF065F46) else MaterialTheme.colorScheme.surfaceVariant
-                                ) {
                                     Icon(
-                                        imageVector = if (ep.isCompleted) Icons.Default.CheckCircle else Icons.Default.Check,
+                                        imageVector = if (markTarget.isCompleted) Icons.Default.CheckCircle else Icons.Default.Check,
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = if (ep.isCompleted) stringResource(R.string.btn_watched)
-                                        else stringResource(R.string.btn_mark_watched)
+                                        stringResource(
+                                            if (markTarget.isCompleted) R.string.label_mark_episode_unwatched
+                                            else R.string.label_mark_episode_watched,
+                                            markTarget.episodeNumber
+                                        )
                                     )
                                 }
                             }
                         }
                     }
                 }
-
-                VerticalLazyScrollbar(
-                    listState = episodesListState,
-                    modifier = Modifier.align(Alignment.CenterEnd)
-                )
             }
-        } else {
-            Spacer(Modifier.weight(1f))
-        }
 
-        // Pinned Bottom Section: Compact Cast Row (localized name + photo only)
-        if (cast.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = stringResource(R.string.label_cast),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(cast, key = { it.id }) { actor ->
-                    CastMemberTile(actor = actor, compact = isSeriesLayout)
+            if (cast.isNotEmpty()) {
+                item(key = "cast") {
+                    Column {
+                        Spacer(Modifier.height(10.dp))
+                        HomeRowTitle(stringResource(R.string.label_cast))
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(FOCUS_ROOM)
+                        ) {
+                            items(cast, key = { it.id }) { actor ->
+                                CastMemberTile(actor = actor)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1913,46 +1853,279 @@ private fun MediaDetailScreen(
 }
 
 @Composable
-private fun VerticalLazyScrollbar(
-    listState: LazyListState,
-    modifier: Modifier = Modifier
-) {
-    val layoutInfo = listState.layoutInfo
-    val totalItems = layoutInfo.totalItemsCount
-    val visibleItems = layoutInfo.visibleItemsInfo
-    if (totalItems == 0 || visibleItems.isEmpty()) return
-    val canScroll = listState.canScrollForward || listState.canScrollBackward
-    if (!canScroll) return
+private fun DetailChip(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = Color(0xFFE6EAF0),
+        maxLines = 1,
+        modifier = Modifier
+            .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    )
+}
 
-    val firstIndex = visibleItems.first().index.toFloat()
-    val firstFraction = if (visibleItems.first().size > 0) {
-        (-visibleItems.first().offset).coerceAtLeast(0).toFloat() / visibleItems.first().size.toFloat()
-    } else 0f
-    val viewportHeight = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(1)
-    val avgItemSize = visibleItems.sumOf { it.size }.toFloat() / visibleItems.size.coerceAtLeast(1)
-    val visibleCountFraction = if (avgItemSize > 0f) (viewportHeight / avgItemSize) else visibleItems.size.toFloat()
-
-    val thumbFraction = (visibleCountFraction / totalItems.toFloat()).coerceIn(0.15f, 1f)
-    val maxStart = (totalItems.toFloat() - visibleCountFraction).coerceAtLeast(0.01f)
-    val scrollProgress = ((firstIndex + firstFraction) / maxStart).coerceIn(0f, 1f)
-
-    BoxWithConstraints(
+/** Main action: a pill, translucent at rest and solid white with dark text when focused. */
+@Composable
+private fun PrimaryPillButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    var focused by remember { mutableStateOf(false) }
+    val content = if (focused) Color(0xFF0B0F14) else Color.White
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(22.dp),
+        color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
         modifier = modifier
-            .width(6.dp)
-            .fillMaxHeight()
-            .background(Color(0xFF1E293B), RoundedCornerShape(3.dp))
+            .height(44.dp)
+            .onFocusChanged { focused = it.isFocused }
     ) {
-        val trackHeight = maxHeight
-        val thumbHeight = (trackHeight * thumbFraction).coerceAtLeast(24.dp)
-        val availableTravel = (trackHeight - thumbHeight).coerceAtLeast(0.dp)
-        Box(
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 18.dp, end = 22.dp)
+        ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = content)
+            Spacer(Modifier.width(8.dp))
+            Text(text, color = content, fontWeight = FontWeight.Bold, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+/** Secondary action: a round icon; its name shows under the buttons while it has focus. */
+@Composable
+private fun RoundIconButton(
+    icon: ImageVector,
+    label: String,
+    onHint: (String?) -> Unit,
+    onClick: () -> Unit,
+    tint: Color? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    val currentLabel by rememberUpdatedState(label)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(22.dp),
+        color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        modifier = Modifier
+            .size(44.dp)
+            .onFocusChanged {
+                val was = focused
+                focused = it.isFocused
+                if (it.isFocused) onHint(currentLabel) else if (was) onHint(null)
+            }
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (focused) Color(0xFF0B0F14) else tint ?: Color.White,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+    if (focused) {
+        // The label can change while focused (e.g. after marking watched)
+        LaunchedEffect(label) { onHint(label) }
+    }
+}
+
+/**
+ * Season names as text tabs. Moving focus onto a season shows its episodes; coming down
+ * from the buttons above lands on the season shown.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun SeasonTabs(
+    seasons: List<SeasonModel>,
+    selectedSeasonId: String?,
+    onSelect: (String) -> Unit
+) {
+    val requesters = remember(seasons) { seasons.associate { it.id to FocusRequester() } }
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .padding(top = 4.dp)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = FOCUS_ROOM)
+            .focusProperties {
+                enter = { requesters[selectedSeasonId] ?: FocusRequester.Default }
+            }
+            .focusGroup()
+    ) {
+        seasons.forEach { s ->
+            var focused by remember { mutableStateOf(false) }
+            val selected = s.id == selectedSeasonId
+            Surface(
+                onClick = { onSelect(s.id) },
+                shape = RoundedCornerShape(18.dp),
+                color = if (focused) Color.White else Color.Transparent,
+                modifier = Modifier
+                    .focusRequester(requesters.getValue(s.id))
+                    .onFocusChanged {
+                        focused = it.isFocused
+                        if (it.isFocused && !selected) onSelect(s.id)
+                    }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.label_season_n, s.seasonNumber),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = when {
+                            focused -> Color(0xFF0B0F14)
+                            selected -> Color.White
+                            else -> Color(0xFF6B7686)
+                        }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 3.dp)
+                            .width(24.dp)
+                            .height(2.dp)
+                            .background(
+                                if (selected && !focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                RoundedCornerShape(1.dp)
+                            )
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Episode tile: a 16:9 card with the episode number (there are no episode stills yet),
+ * progress along the bottom, and the title and length or time left underneath.
+ */
+@Composable
+private fun EpisodeCard(
+    episode: EpisodeModel,
+    file: MediaFileModel,
+    onFocused: () -> Unit,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) FOCUS_SCALE else 1f, label = "episodeScale")
+    val durationMs = ((file.durationSeconds ?: 0.0) * 1000).toLong()
+    val inProgress = episode.positionMs > 0 && !episode.isCompleted
+    val fraction = when {
+        episode.isCompleted -> 1f
+        inProgress && durationMs > 0 -> (episode.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    Column(modifier = Modifier.width(EPISODE_WIDTH)) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            color = if (focused) Color(0xFF2A3341) else Color(0xFF1A212C),
+            border = if (focused) BorderStroke(FOCUS_FRAME, Color.White) else null,
             modifier = Modifier
-                .padding(top = availableTravel * scrollProgress)
-                .width(6.dp)
-                .height(thumbHeight)
-                .background(Color(0xFF38BDF8), RoundedCornerShape(3.dp))
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Text(
+                    text = episode.episodeNumber.toString(),
+                    style = MaterialTheme.typography.displayMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White.copy(alpha = 0.10f),
+                    modifier = Modifier.align(Alignment.Center)
+                )
+                Text(
+                    text = "E${episode.episodeNumber}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier
+                        .padding(start = 8.dp, top = 6.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                if (fraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.25f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(fraction)
+                                .background(if (episode.isCompleted) Color(0xFF4ADE80) else MaterialTheme.colorScheme.primary)
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = episode.title,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (focused) Color.White else MaterialTheme.colorScheme.onSurface
+        )
+        val length = if (durationMs > 0) stringResource(R.string.label_minutes, (durationMs / 60_000L).toInt()) else null
+        Text(
+            text = when {
+                episode.isCompleted -> listOfNotNull("✓ ${stringResource(R.string.btn_watched)}", length).joinToString(" · ")
+                inProgress -> timeLeftText(file, episode.positionMs) ?: stringResource(R.string.btn_resume)
+                else -> length.orEmpty()
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = when {
+                episode.isCompleted -> Color(0xFF4ADE80)
+                inProgress -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
         )
     }
+}
+
+/** "24 min left" / "1 h 52 min left" for a file played up to [positionMs]; null if its length is unknown. */
+@Composable
+private fun timeLeftText(file: MediaFileModel, positionMs: Long): String? {
+    val durationMs = ((file.durationSeconds ?: return null) * 1000).toLong()
+    val leftMin = ((durationMs - positionMs) / 60_000L).toInt()
+    return when {
+        durationMs <= 0 || leftMin < 1 -> null
+        leftMin >= 60 -> stringResource(R.string.label_time_left_hm, leftMin / 60, leftMin % 60)
+        else -> stringResource(R.string.label_time_left_m, leftMin)
+    }
+}
+
+private val ISO3_TO_ISO2: Map<String, String> by lazy {
+    Locale.getISOLanguages().associateBy { code -> runCatching { Locale(code).isO3Language }.getOrDefault("") }
+}
+
+/** "rus" / "ru" / "ger" -> "RU" / "RU" / "DE"; unknown or undetermined -> null. */
+private fun shortLanguage(code: String?): String? {
+    val c = code?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "und" } ?: return null
+    val two = when {
+        c.length == 2 -> c
+        c.length == 3 -> ISO3_TO_ISO2[c] ?: when (c) {
+            "ger" -> "de"; "fre" -> "fr"; "chi" -> "zh"; "cze" -> "cs"; "dut" -> "nl"; "gre" -> "el"
+            "per" -> "fa"; "rum" -> "ro"; "slo" -> "sk"; "alb" -> "sq"; "arm" -> "hy"; "geo" -> "ka"
+            else -> c
+        }
+        else -> return null
+    }
+    return two.uppercase()
 }
 
 @Composable
