@@ -146,6 +146,70 @@ fun PlayerScreen(
         interactionNonce++
     }
 
+    // Persist the user's track choice for this series/movie so the next episode starts with the same tracks
+    val preferenceScopeType = if (episodeId != null) "SERIES" else "MOVIE"
+
+    fun rememberAudioChoice(stream: MediaStreamModel) {
+        val lang = stream.language?.trim()?.takeIf { it.isNotEmpty() }
+        // Without a language tag the server falls back to the track's title, then its position
+        val ordinal = if (lang == null) audioStreams.indexOf(stream).takeIf { it >= 0 } else null
+        scope.launch {
+            runCatching {
+                api.saveTrackPreference(
+                    scopeType = preferenceScopeType,
+                    scopeId = mediaItemId,
+                    streamType = "AUDIO",
+                    preferredLanguages = listOfNotNull(lang),
+                    titlePattern = exactTitlePattern(stream.title),
+                    preferredChannels = stream.channels,
+                    trackOrdinal = ordinal
+                )
+            }
+        }
+    }
+
+    fun rememberSubtitleChoice(subRef: String?) {
+        val languages: List<String>
+        var preferSdh = false
+        var titlePattern: String? = null
+        var ordinal: Int? = null
+        when {
+            // "Off" is remembered as no language, no title and no position
+            subRef.isNullOrBlank() -> languages = emptyList()
+            subRef.startsWith("stream:") -> {
+                val idx = subRef.removePrefix("stream:").toIntOrNull()
+                val sub = embeddedSubs.firstOrNull { it.streamIndex == idx } ?: return
+                val lang = sub.language?.trim()?.takeIf { it.isNotEmpty() }
+                languages = listOfNotNull(lang)
+                preferSdh = sub.isSdh
+                titlePattern = exactTitlePattern(sub.title)
+                // Position among all embedded subtitle streams, same order as on the server
+                if (lang == null) ordinal = embeddedSubs.indexOf(sub).takeIf { it >= 0 }
+            }
+            subRef.startsWith("sidecar:") -> {
+                val scId = subRef.removePrefix("sidecar:")
+                val sc = mediaFile.sidecars.firstOrNull { it.id == scId } ?: return
+                val lang = sc.language?.trim()?.takeIf { it.isNotEmpty() } ?: return
+                // Sidecar file names differ per episode, so only the language is remembered
+                languages = listOf(lang)
+            }
+            else -> return
+        }
+        scope.launch {
+            runCatching {
+                api.saveTrackPreference(
+                    scopeType = preferenceScopeType,
+                    scopeId = mediaItemId,
+                    streamType = "SUBTITLE",
+                    preferredLanguages = languages,
+                    preferSdh = preferSdh,
+                    titlePattern = titlePattern,
+                    trackOrdinal = ordinal
+                )
+            }
+        }
+    }
+
     fun applySelectedTracks(tracks: Tracks, s: PlaybackSessionModel?) {
         if (s == null) return
         val builder = exoPlayer.trackSelectionParameters.buildUpon()
@@ -1191,6 +1255,7 @@ fun PlayerScreen(
                             badge = stream.channels?.let { "${it}ch" },
                             selected = session?.selectedAudioStreamIndex == stream.streamIndex,
                             onSelect = {
+                                rememberAudioChoice(stream)
                                 if (session?.protocol == "HLS") {
                                     switchModeOrTrack(
                                         requestedMode = session?.selectedMode ?: "TRANSCODE",
@@ -1214,6 +1279,7 @@ fun PlayerScreen(
                         label = stringResource(R.string.player_subtitles_off),
                         selected = session?.selectedSubtitleRef.isNullOrBlank(),
                         onSelect = {
+                            rememberSubtitleChoice(null)
                             if (session?.protocol == "HLS") {
                                 switchModeOrTrack(
                                     requestedMode = session?.selectedMode ?: "TRANSCODE",
@@ -1246,6 +1312,7 @@ fun PlayerScreen(
                             badge = badge,
                             selected = session?.selectedSubtitleRef == ref,
                             onSelect = {
+                                rememberSubtitleChoice(ref)
                                 if (sub.isBitmapSubtitle || session?.protocol == "HLS") {
                                     switchModeOrTrack(
                                         requestedMode = if (sub.isBitmapSubtitle) "TRANSCODE" else (session?.selectedMode ?: "TRANSCODE"),
@@ -1271,6 +1338,7 @@ fun PlayerScreen(
                             badge = sidecarBadgeText,
                             selected = session?.selectedSubtitleRef == ref,
                             onSelect = {
+                                rememberSubtitleChoice(ref)
                                 if (session?.protocol == "HLS") {
                                     switchModeOrTrack(
                                         requestedMode = session?.selectedMode ?: "TRANSCODE",
@@ -1377,6 +1445,16 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/**
+ * Builds a case-insensitive exact-match pattern for a track title (e.g. "Дубляж", "LostFilm"),
+ * used by the server's JavaScript RegExp to tell apart several tracks in the same language.
+ */
+private fun exactTitlePattern(title: String?): String? {
+    val clean = title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val escaped = clean.replace(Regex("""[\\^$.|?*+()\[\]{}]""")) { "\\" + it.value }
+    return "^\\s*$escaped\\s*$"
 }
 
 private fun formatAudioTrackLabel(stream: MediaStreamModel): String {

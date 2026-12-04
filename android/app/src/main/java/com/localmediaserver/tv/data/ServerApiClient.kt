@@ -440,6 +440,36 @@ class ServerApiClient(private var baseUrl: String) {
         return Triple(audioLang, subLang, preferSdh)
     }
 
+    /**
+     * Saves a scoped track preference (e.g. SERIES / MOVIE) so the server picks the same
+     * track for the next episode. [titlePattern] must already be a regex-safe pattern.
+     */
+    suspend fun saveTrackPreference(
+        scopeType: String,
+        scopeId: String,
+        streamType: String,
+        preferredLanguages: List<String>,
+        preferSdh: Boolean = false,
+        titlePattern: String? = null,
+        preferredChannels: Int? = null,
+        trackOrdinal: Int? = null
+    ) {
+        sendJson(
+            "PUT",
+            "/api/v1/track-preferences",
+            JSONObject().apply {
+                put("scopeType", scopeType)
+                put("scopeId", scopeId)
+                put("streamType", streamType)
+                put("preferredLanguages", JSONArray(preferredLanguages))
+                put("preferSdh", preferSdh)
+                put("preferredTitlePattern", titlePattern ?: JSONObject.NULL)
+                put("preferredChannels", preferredChannels ?: JSONObject.NULL)
+                put("preferredTrackOrdinal", trackOrdinal ?: JSONObject.NULL)
+            }
+        )
+    }
+
     suspend fun saveGlobalTrackPreferences(audioLang: String, subLang: String, preferSdh: Boolean) {
         sendJson(
             "PUT",

@@ -19,6 +19,13 @@ import {
 } from '../types/api.ts';
 import type { TvStrings } from '../i18n/translations.ts';
 
+/** Case-insensitive exact-match pattern for a track title, so tracks in the same language can be told apart. */
+function exactTitlePattern(title: string | null | undefined): string | null {
+  const clean = (title || '').trim();
+  if (!clean) return null;
+  return `^\\s*${clean.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&')}\\s*$`;
+}
+
 interface VideoPlayerOverlayProps {
   clientId: string;
   mediaItemId: string;
@@ -77,6 +84,8 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
       isExternal: boolean;
       language: string | null;
       isSdh: boolean;
+      title: string | null;
+      ordinal: number | null;
     }> = [];
 
     for (const sc of file.sidecars) {
@@ -88,11 +97,17 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
         isExternal: true,
         language: sc.language,
         isSdh: sc.is_sdh === 1,
+        // Sidecar file names differ per episode, so they are not used for matching
+        title: null,
+        ordinal: null,
       });
     }
 
+    // Position among all embedded subtitle streams (same order the server uses), counted before filtering
+    let subtitleOrdinal = -1;
     for (const s of file.streams) {
       if (s.stream_type !== 'SUBTITLE') continue;
+      subtitleOrdinal += 1;
       const t = (s.title || '').trim().toLowerCase();
       if (
         t === 'no subtitles' ||
@@ -114,6 +129,8 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
         isExternal: false,
         language: s.language,
         isSdh: s.is_sdh === 1,
+        title: s.title,
+        ordinal: subtitleOrdinal,
       });
     }
     return opts;
@@ -276,14 +293,20 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
     setOpenMenu('NONE');
 
     const stream = audioStreams.find((s) => s.stream_index === streamIndex);
-    if (saveScope !== 'ONCE' && stream?.language) {
+    // A track without a language tag is remembered by title and position, but only per series/movie:
+    // a position means nothing across different files, so it is never saved globally.
+    const canSaveAudio = !!stream && (!!stream.language || saveScope === 'SERIES');
+    if (saveScope !== 'ONCE' && stream && canSaveAudio) {
       await apiFetch('/api/v1/track-preferences', {
         method: 'PUT',
         body: JSON.stringify({
           scopeType: saveScope === 'GLOBAL' ? 'GLOBAL' : episodeId ? 'SERIES' : 'MOVIE',
           scopeId: saveScope === 'GLOBAL' ? '' : mediaItemId,
           streamType: 'AUDIO',
-          preferredLanguages: [stream.language],
+          preferredLanguages: stream.language ? [stream.language] : [],
+          preferredTitlePattern: exactTitlePattern(stream.title),
+          preferredChannels: stream.channels ?? null,
+          preferredTrackOrdinal: stream.language ? null : audioStreams.indexOf(stream),
         }),
       }).catch(() => {});
     }
@@ -322,7 +345,11 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
     setOpenMenu('NONE');
 
     const chosen = subtitleOptions.find((o) => o.ref === subRef);
-    if (saveScope !== 'ONCE') {
+    // "Off" is saved as an empty language list. A subtitle without a language tag is remembered by
+    // title and position (embedded only, per series/movie); otherwise it would be saved as "Off".
+    const unlabeled = !!chosen && !chosen.language;
+    const canSaveSub = !unlabeled || (chosen?.ordinal !== null && saveScope === 'SERIES');
+    if (saveScope !== 'ONCE' && canSaveSub) {
       await apiFetch('/api/v1/track-preferences', {
         method: 'PUT',
         body: JSON.stringify({
@@ -331,6 +358,8 @@ export const VideoPlayerOverlay: React.FC<VideoPlayerOverlayProps> = ({
           streamType: 'SUBTITLE',
           preferredLanguages: chosen?.language ? [chosen.language] : [],
           preferSdh: chosen?.isSdh || false,
+          preferredTitlePattern: exactTitlePattern(chosen?.title),
+          preferredTrackOrdinal: unlabeled ? chosen?.ordinal ?? null : null,
         }),
       }).catch(() => {});
     }

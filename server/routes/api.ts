@@ -64,6 +64,7 @@ function getAllTrackPreferences(db: DatabaseSync): TrackPreferenceInput[] {
     preferForced: r.prefer_forced === 1,
     preferredChannels: r.preferred_channels ?? null,
     preferredTitlePattern: r.preferred_title_pattern ?? null,
+    preferredTrackOrdinal: r.preferred_track_ordinal ?? null,
   }));
 }
 
@@ -1777,11 +1778,15 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       preferForced = false,
       preferredChannels = null,
       preferredTitlePattern = null,
+      preferredTrackOrdinal = null,
     } = req.body || {};
 
     if (!streamType || !['AUDIO', 'SUBTITLE'].includes(streamType)) {
       throw new AppError('VALIDATION_ERROR', 'streamType must be AUDIO or SUBTITLE.');
     }
+    const ordinalNum = Number(preferredTrackOrdinal);
+    const cleanOrdinal =
+      preferredTrackOrdinal !== null && Number.isInteger(ordinalNum) && ordinalNum >= 0 ? ordinalNum : null;
 
     const validScope: PreferenceScope = ['GLOBAL', 'SERIES', 'MOVIE', 'EPISODE'].includes(scopeType)
       ? scopeType
@@ -1797,7 +1802,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       db.prepare(
         `UPDATE track_preferences
          SET preferred_languages_json = ?, prefer_sdh = ?, prefer_forced = ?,
-             preferred_channels = ?, preferred_title_pattern = ?, updated_at = ?
+             preferred_channels = ?, preferred_title_pattern = ?, preferred_track_ordinal = ?, updated_at = ?
          WHERE id = ?`,
       ).run(
         JSON.stringify(preferredLanguages),
@@ -1805,6 +1810,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         preferForced ? 1 : 0,
         preferredChannels,
         preferredTitlePattern,
+        cleanOrdinal,
         now,
         existing.id,
       );
@@ -1812,8 +1818,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       db.prepare(
         `INSERT INTO track_preferences (
           id, scope_type, scope_id, stream_type, preferred_languages_json,
-          prefer_sdh, prefer_forced, preferred_channels, preferred_title_pattern, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          prefer_sdh, prefer_forced, preferred_channels, preferred_title_pattern, preferred_track_ordinal, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         uuidv4(),
         validScope,
@@ -1824,6 +1830,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         preferForced ? 1 : 0,
         preferredChannels,
         preferredTitlePattern,
+        cleanOrdinal,
         now,
       );
     }

@@ -365,6 +365,69 @@ describe('Semantic track preference matching (TRACK-003..TRACK-006, TRACK-010)',
     const res = resolveTracksForMedia(streams, sidecars, prefs, { seriesId: 'series-1' });
     expect(res.subtitleSelection).toBeNull();
   });
+
+  describe('tracks without a language tag (remembered by title, then position)', () => {
+    // Same layout as a typical series episode: untagged tracks, identical order in every file
+    const untagged: MediaStreamRecord[] = [
+      { ...streams[1], id: 'u-a1', stream_index: 1, language: null, title: 'Дубляж', is_default: 1 },
+      { ...streams[1], id: 'u-a2', stream_index: 2, language: null, title: 'LostFilm [5.1]', is_default: 0 },
+      { ...streams[1], id: 'u-a3', stream_index: 3, language: null, title: null, is_default: 0 },
+      { ...streams[4], id: 'u-s1', stream_index: 4, language: null, title: 'Forced' },
+      { ...streams[4], id: 'u-s2', stream_index: 5, language: null, title: null },
+    ];
+    const seriesPref = (
+      streamType: 'AUDIO' | 'SUBTITLE',
+      extra: Partial<TrackPreferenceInput>,
+    ): TrackPreferenceInput => ({
+      scopeType: 'SERIES',
+      scopeId: 'series-1',
+      streamType,
+      preferredLanguages: [],
+      preferSdh: false,
+      preferForced: false,
+      preferredChannels: null,
+      preferredTitlePattern: null,
+      ...extra,
+    });
+    const ids = { seriesId: 'series-1' };
+
+    it('picks an untagged audio track by its exact title', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTitlePattern: '^\\s*LostFilm \\[5\\.1\\]\\s*$', preferredTrackOrdinal: 0 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(2);
+    });
+
+    it('falls back to the track position when the title does not match', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTitlePattern: '^\\s*Other\\s*$', preferredTrackOrdinal: 2 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(3);
+    });
+
+    it('uses the file default when the position is out of range', () => {
+      const prefs = [seriesPref('AUDIO', { preferredTrackOrdinal: 7 })];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).audioStream?.stream_index).toBe(1);
+    });
+
+    it('selects an untagged embedded subtitle by position', () => {
+      const prefs = [seriesPref('SUBTITLE', { preferredTrackOrdinal: 1 })];
+      const sel = resolveTracksForMedia(untagged, sidecars, prefs, ids).subtitleSelection;
+      expect(sel?.kind).toBe('EMBEDDED');
+      if (sel?.kind === 'EMBEDDED') expect(sel.stream.stream_index).toBe(5);
+    });
+
+    it('keeps subtitles off when the preference has no language, title or position', () => {
+      const prefs = [seriesPref('SUBTITLE', {})];
+      expect(resolveTracksForMedia(untagged, sidecars, prefs, ids).subtitleSelection).toBeNull();
+    });
+
+    it('ignores an invalid stored title pattern instead of throwing', () => {
+      const prefs = [
+        seriesPref('AUDIO', { preferredTitlePattern: '(C++', preferredTrackOrdinal: 1 }),
+        { ...seriesPref('SUBTITLE', { preferredTitlePattern: '[' }), preferredLanguages: ['en'] },
+      ];
+      const res = resolveTracksForMedia(untagged, sidecars, prefs, ids);
+      expect(res.audioStream?.stream_index).toBe(2);
+      expect(res.subtitleSelection).toBeNull(); // no English subtitles in this file
+    });
+  });
 });
 
 describe('Playback decision engine (PLAY-001..PLAY-010)', () => {
@@ -464,6 +527,11 @@ describe('SQLite migrations and backup (NFR-004, 03 §4)', () => {
     expect(tableNames.has('media_files')).toBe(true);
     expect(tableNames.has('playback_sessions')).toBe(true);
     expect(tableNames.has('track_preferences')).toBe(true);
+
+    const prefColumns = dbManager.db.prepare(`PRAGMA table_info(track_preferences)`).all() as Array<{
+      name: string;
+    }>;
+    expect(prefColumns.some((c) => c.name === 'preferred_track_ordinal')).toBe(true);
 
     const backupFile = dbManager.createBackup('unit');
     expect(fs.existsSync(backupFile)).toBe(true);
