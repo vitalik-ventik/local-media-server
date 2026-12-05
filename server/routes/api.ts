@@ -18,6 +18,7 @@ import {
   DEFAULT_ANDROID_TV_CAPABILITY,
   DEFAULT_BROWSER_CAPABILITY,
   decidePlaybackPlan,
+  optimizationReasons,
 } from '../modules/playback/playbackDecision.ts';
 import { resolveTracksForMedia, type TrackPreferenceInput } from '../modules/tracks/trackMatcher.ts';
 import { normalizePathForCompare } from '../modules/scanner/filenameParser.ts';
@@ -125,8 +126,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       .prepare(
         `SELECT
           (SELECT COUNT(*) FROM libraries) as libraries,
-          (SELECT COUNT(*) FROM media_items WHERE type = 'MOVIE') as movies,
-          (SELECT COUNT(*) FROM media_items WHERE type = 'SERIES') as series,
+          (SELECT COUNT(*) FROM media_items WHERE type = 'MOVIE' AND is_animation = 0) as movies,
+          (SELECT COUNT(*) FROM media_items WHERE type = 'SERIES' AND is_animation = 0) as series,
           (SELECT COUNT(*) FROM media_items WHERE is_animation = 1) as cartoons,
           (SELECT COUNT(*) FROM media_files) as files,
           (SELECT COUNT(*) FROM client_devices) as clients`,
@@ -2013,6 +2014,48 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     res.json({
       files: rows.map((r) => ({ ...attachFileDetails(r), has_optimized_copy: r.has_optimized_copy === 1 })),
     });
+  });
+
+  /**
+   * For each catalog item with originals that will likely play poorly on the TV (see optimizationReason):
+   * how many there are and how many of them already have an optimized copy. Items that play fine are left out.
+   */
+  router.get('/admin/media-items/playback-health', requireAdmin, (_req, res) => {
+    const files = db
+      .prepare(
+        `SELECT mf.id, mf.media_item_id, mf.container, mf.file_size, mf.duration_seconds,
+                EXISTS (SELECT 1 FROM media_files o
+                        WHERE o.derived_from_media_file_id = mf.id AND o.file_kind = 'OPTIMIZED'
+                          AND o.availability = 'AVAILABLE') AS has_optimized_copy
+         FROM media_files mf
+         WHERE mf.file_kind = 'ORIGINAL' AND mf.availability = 'AVAILABLE' AND mf.media_item_id IS NOT NULL`,
+      )
+      .all() as any[];
+    const streamsByFile = new Map<string, any[]>();
+    for (const s of db
+      .prepare(
+        `SELECT ms.* FROM media_streams ms JOIN media_files mf ON mf.id = ms.media_file_id
+         WHERE mf.file_kind = 'ORIGINAL' AND mf.availability = 'AVAILABLE' ORDER BY ms.stream_index ASC`,
+      )
+      .all() as any[]) {
+      const list = streamsByFile.get(s.media_file_id);
+      if (list) list.push(s);
+      else streamsByFile.set(s.media_file_id, [s]);
+    }
+
+    const items: Record<string, { problemFiles: number; optimizedProblemFiles: number; reasons: string[] }> = {};
+    for (const f of files) {
+      const streams = streamsByFile.get(f.id);
+      // Not analyzed yet: nothing to judge by
+      if (!streams || streams.length === 0) continue;
+      const reasons = optimizationReasons(f.container, streams, Number(f.file_size) || 0, f.duration_seconds);
+      if (reasons.length === 0) continue;
+      const entry = (items[f.media_item_id] ??= { problemFiles: 0, optimizedProblemFiles: 0, reasons: [] });
+      entry.problemFiles += 1;
+      if (f.has_optimized_copy === 1) entry.optimizedProblemFiles += 1;
+      for (const r of reasons) if (!entry.reasons.includes(r)) entry.reasons.push(r);
+    }
+    res.json({ items });
   });
 
   router.delete('/admin/optimized-files/:mediaFileId', requireAdmin, (req, res) => {

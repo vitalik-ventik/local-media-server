@@ -19,7 +19,9 @@ export const DEFAULT_ANDROID_TV_CAPABILITY: ClientCapabilityProfile = {
   maxVideoBitDepth: 10,
   maxWidth: 3840,
   maxHeight: 2160,
-  supportedAudioCodecs: ['aac', 'mp3', 'ac3', 'eac3', 'flac', 'opus'],
+  // No AC3/E-AC3: the TV player has no decoder of its own for them (no sound or stuttering), so the
+  // server converts them to AAC. Keep in step with the Android app's registerClient.
+  supportedAudioCodecs: ['aac', 'mp3', 'flac', 'opus'],
   maxAudioChannels: 6,
   supportedTextSubtitles: ['srt', 'subrip', 'ass', 'ssa', 'tx3g', 'webvtt'],
   supportsBitmapSubtitles: true,
@@ -32,6 +34,43 @@ export interface PlaybackPlan {
   transcodeAudio: boolean;
   remuxContainer: boolean;
   reason: string;
+}
+
+/** Above this overall bitrate a file tends to stutter over home Wi-Fi even when it plays directly. */
+export const HEAVY_BITRATE_BPS = 40_000_000;
+
+/**
+ * Why an original file will likely play poorly on the TV, or null when it should play fine: the TV would
+ * have to transcode it on the fly (video it cannot decode, or any audio track it cannot play, such as
+ * AC3, E-AC3 or DTS: the one picked by language preference may be any of them), it has 10-bit video
+ * (allowed, but in practice it stutters on the TV), or it is so heavy that the network may not keep up.
+ * An optimized copy (8-bit H.264, AAC stereo, MP4) fixes all of them.
+ */
+export type OptimizationReason = 'TRANSCODE_VIDEO' | 'TRANSCODE_AUDIO' | 'VIDEO_10BIT' | 'HEAVY_BITRATE';
+
+export function optimizationReasons(
+  container: string | null,
+  streams: MediaStreamRecord[],
+  fileSizeBytes: number,
+  durationSeconds: number | null,
+): OptimizationReason[] {
+  const reasons: OptimizationReason[] = [];
+  const plan = decidePlaybackPlan('AUTO', container, streams, null, DEFAULT_ANDROID_TV_CAPABILITY);
+  const video = streams.find((s) => s.stream_type === 'VIDEO');
+  if (plan.transcodeVideo) reasons.push('TRANSCODE_VIDEO');
+  else if (video && video.bit_depth !== null && video.bit_depth > 8) reasons.push('VIDEO_10BIT');
+  const tv = DEFAULT_ANDROID_TV_CAPABILITY;
+  const playableAudio = new Set(tv.supportedAudioCodecs.map((c) => c.toLowerCase()));
+  const audioTrackUnplayable = streams.some(
+    (s) =>
+      s.stream_type === 'AUDIO' &&
+      (!playableAudio.has(s.codec.toLowerCase()) || (s.channels !== null && s.channels > tv.maxAudioChannels)),
+  );
+  if (plan.transcodeAudio || audioTrackUnplayable) reasons.push('TRANSCODE_AUDIO');
+  if (durationSeconds && durationSeconds > 0 && (fileSizeBytes * 8) / durationSeconds > HEAVY_BITRATE_BPS) {
+    reasons.push('HEAVY_BITRATE');
+  }
+  return reasons;
 }
 
 function containerMatches(rawContainer: string | null, supported: string[]): boolean {

@@ -17,6 +17,7 @@ import {
   DEFAULT_ANDROID_TV_CAPABILITY,
   DEFAULT_BROWSER_CAPABILITY,
   decidePlaybackPlan,
+  optimizationReasons,
 } from '../server/modules/playback/playbackDecision.ts';
 import express from 'express';
 import { DatabaseManager } from '../server/storage/db.ts';
@@ -493,9 +494,20 @@ describe('Playback decision engine (PLAY-001..PLAY-010)', () => {
     },
   ];
 
-  it('selects DIRECT_PLAY for compatible Android TV profile and TRANSCODE for browser on HEVC 10-bit', () => {
+  it('keeps HEVC 10-bit video for the Android TV but converts its E-AC3, and transcodes both for the browser', () => {
     const tvPlan = decidePlaybackPlan('AUTO', 'matroska,webm', hevcStreams, 1, DEFAULT_ANDROID_TV_CAPABILITY);
-    expect(tvPlan.selectedMode).toBe('DIRECT_PLAY');
+    expect(tvPlan.selectedMode).toBe('TRANSCODE');
+    expect(tvPlan.transcodeVideo).toBe(false);
+    expect(tvPlan.transcodeAudio).toBe(true);
+    // Same video with AAC plays directly on the TV
+    const tvAac = decidePlaybackPlan(
+      'AUTO',
+      'matroska,webm',
+      [hevcStreams[0], { ...hevcStreams[1], codec: 'aac' }],
+      1,
+      DEFAULT_ANDROID_TV_CAPABILITY,
+    );
+    expect(tvAac.selectedMode).toBe('DIRECT_PLAY');
 
     const browserPlan = decidePlaybackPlan('AUTO', 'matroska,webm', hevcStreams, 1, DEFAULT_BROWSER_CAPABILITY);
     expect(browserPlan.selectedMode).toBe('TRANSCODE');
@@ -512,6 +524,25 @@ describe('Playback decision engine (PLAY-001..PLAY-010)', () => {
     expect(plan.selectedMode).toBe('TRANSCODE');
     expect(plan.transcodeVideo).toBe(false);
     expect(plan.transcodeAudio).toBe(true);
+  });
+
+  it('flags originals the TV would transcode (any audio track counts), 10-bit or too heavy, and leaves the rest alone', () => {
+    const hour = 3600;
+    const h264Aac: MediaStreamRecord[] = [
+      { ...hevcStreams[0], codec: 'h264', bit_depth: 8, pixel_format: 'yuv420p' },
+      { ...hevcStreams[1], codec: 'aac', channels: 2 },
+    ];
+    expect(optimizationReasons('matroska,webm', h264Aac, 4e9, hour)).toEqual([]);
+    // ~67 Mbit/s overall
+    expect(optimizationReasons('matroska,webm', h264Aac, 30e9, hour)).toEqual(['HEAVY_BITRATE']);
+    // The fixture is 10-bit HEVC with E-AC3
+    expect(optimizationReasons('matroska,webm', hevcStreams, 4e9, hour)).toEqual(['VIDEO_10BIT', 'TRANSCODE_AUDIO']);
+    expect(optimizationReasons('matroska,webm', [h264Aac[0], hevcStreams[1]], 4e9, hour)).toEqual(['TRANSCODE_AUDIO']);
+    expect(optimizationReasons('matroska,webm', [h264Aac[0], h264Aac[1], hevcStreams[1]], 4e9, hour)).toEqual(['TRANSCODE_AUDIO']);
+    const av1: MediaStreamRecord[] = [{ ...h264Aac[0], codec: 'av1' }, h264Aac[1]];
+    expect(optimizationReasons('matroska,webm', av1, 4e9, hour)).toEqual(['TRANSCODE_VIDEO']);
+    const dts: MediaStreamRecord[] = [h264Aac[0], { ...h264Aac[1], codec: 'dts' }];
+    expect(optimizationReasons('matroska,webm', dts, 4e9, hour)).toEqual(['TRANSCODE_AUDIO']);
   });
 });
 

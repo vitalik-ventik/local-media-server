@@ -60,6 +60,13 @@ interface ServerInfo {
   };
 }
 
+/** Originals of a catalog item that will likely play poorly on the TV, and how many have an optimized copy */
+interface PlaybackHealth {
+  problemFiles: number;
+  optimizedProblemFiles: number;
+  reasons: Array<'TRANSCODE_VIDEO' | 'TRANSCODE_AUDIO' | 'VIDEO_10BIT' | 'HEAVY_BITRATE'>;
+}
+
 interface AdminDashboardProps {
   locale: AppLocale;
   onChangeLocale?: (next: AppLocale) => void;
@@ -111,12 +118,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Cleanup of titles deleted from disk: the list shown for confirmation, null when the dialog is closed
   const [cleanupItems, setCleanupItems] = useState<MissingItemDto[] | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [playbackHealth, setPlaybackHealth] = useState<Record<string, PlaybackHealth>>({});
   const [tmdbKeyDraft, setTmdbKeyDraft] = useState('');
   const [adminPinDraft, setAdminPinDraft] = useState('');
 
   const loadAll = async () => {
     try {
-      const [infoRes, libsRes, jobsRes, clientsRes, sessRes, diagRes, moviesRes, seriesRes, cartoonsRes, filesRes] =
+      const [infoRes, libsRes, jobsRes, clientsRes, sessRes, diagRes, moviesRes, seriesRes, cartoonsRes, filesRes, healthRes] =
         await Promise.all([
           apiFetch<ServerInfo>('/api/v1/server/info'),
           apiFetch<{ libraries: LibraryDto[] }>('/api/v1/libraries'),
@@ -130,6 +138,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           // Movies and Series leave cartoons out (they have their own section), so ask for them too
           apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/cartoons?includeMissing=1&limit=100'),
           apiFetch<{ files: MediaFileDto[] }>('/api/v1/admin/media-files'),
+          apiFetch<{ items: Record<string, PlaybackHealth> }>('/api/v1/admin/media-items/playback-health'),
         ]);
       setServerInfo(infoRes);
       setLibraries(libsRes.libraries);
@@ -139,6 +148,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setLogs(diagRes.recentLogs || []);
       setMediaItems([...moviesRes.items, ...seriesRes.items, ...cartoonsRes.items]);
       setMediaFiles(filesRes.files);
+      setPlaybackHealth(healthRes.items);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load server state.');
     }
@@ -815,10 +825,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ) : null}
 
               {/* KPI Strip */}
-              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
                 {[
                   [t.dashboard.kpiMovies, serverInfo?.counts.movies ?? 0],
                   [t.dashboard.kpiSeries, serverInfo?.counts.series ?? 0],
+                  [t.dashboard.kpiCartoons, serverInfo?.counts.cartoons ?? 0],
                   [t.dashboard.kpiFiles, serverInfo?.counts.files ?? 0],
                   [t.dashboard.kpiSessions, sessions.length],
                 ].map(([label, val]) => (
@@ -1219,58 +1230,96 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <p className="text-sm text-slate-400">{t.media.noItemsFound}</p>
                 ) : null}
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                  {filteredMediaItems.map((item) => (
-                    <div
-                      key={item.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => openItemDialog(item)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          openItemDialog(item);
-                        }
-                      }}
-                      className="flex cursor-pointer gap-3.5 rounded-xl border border-slate-800 bg-[#111827] p-3.5 transition-colors hover:border-slate-600 hover:bg-slate-900 focus:border-blue-500 focus:outline-none"
-                    >
-                      <MediaPoster
-                        src={item.posterUrl}
-                        title={item.title}
-                        year={item.year}
-                        type={item.type}
-                        className="h-28 w-20 shrink-0 rounded-lg"
-                      />
-                      <div className="flex min-w-0 flex-1 flex-col justify-between">
-                        <div>
-                          <p className="font-display truncate text-sm font-semibold text-white">{item.title}</p>
-                          <p className="mt-0.5 text-xs text-slate-400">
-                            {item.type}
-                            {item.is_animation ? ` · ${t.media.animationTag}` : ''}
-                            {item.year ? ` · ${item.year}` : ''}
-                            {' · '}
-                            {item.match_status}
-                          </p>
-                          <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
-                            {item.fileCount} {t.media.filesWord} · {item.optimizedFileCount} {t.media.optimizedWord}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 pt-2">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingItem(item);
-                              setRematchQuery(item.title);
-                              setRematchResults([]);
-                            }}
-                            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-                          >
-                            <Wrench className="h-3 w-3" />
-                            <span>{t.media.editRematch}</span>
-                          </button>
+                  {filteredMediaItems.map((item) => {
+                    const health = playbackHealth[item.id];
+                    const fullyOptimized = health ? health.optimizedProblemFiles >= health.problemFiles : false;
+                    const reasonText = health
+                      ? health.reasons
+                          .map((r) =>
+                            r === 'TRANSCODE_VIDEO'
+                              ? t.media.reasonTranscodeVideo
+                              : r === 'TRANSCODE_AUDIO'
+                                ? t.media.reasonTranscodeAudio
+                                : r === 'VIDEO_10BIT'
+                                  ? t.media.reasonVideo10bit
+                                  : t.media.reasonHeavyBitrate,
+                          )
+                          .join('; ')
+                      : '';
+                    const healthHint = !health
+                      ? ''
+                      : fullyOptimized
+                        ? t.media.playbackOptimized
+                        : t.media.playbackWarning
+                            .replace('{reasons}', reasonText)
+                            .replace('{done}', String(health.optimizedProblemFiles))
+                            .replace('{total}', String(health.problemFiles));
+                    return (
+                      <div
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openItemDialog(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            openItemDialog(item);
+                          }
+                        }}
+                        className="flex cursor-pointer gap-3.5 rounded-xl border border-slate-800 bg-[#111827] p-3.5 transition-colors hover:border-slate-600 hover:bg-slate-900 focus:border-blue-500 focus:outline-none"
+                      >
+                        <MediaPoster
+                          src={item.posterUrl}
+                          title={item.title}
+                          year={item.year}
+                          type={item.type}
+                          className="h-28 w-20 shrink-0 rounded-lg"
+                        />
+                        <div className="flex min-w-0 flex-1 flex-col justify-between">
+                          <div>
+                            <div className="flex items-start gap-1.5">
+                              <p className="font-display min-w-0 flex-1 truncate text-sm font-semibold text-white">
+                                {item.title}
+                              </p>
+                              {health ? (
+                                <span title={healthHint} aria-label={healthHint} role="img" className="shrink-0">
+                                  {fullyOptimized ? (
+                                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                                  ) : (
+                                    <AlertTriangle className="h-4 w-4 text-amber-400" />
+                                  )}
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mt-0.5 text-xs text-slate-400">
+                              {item.type}
+                              {item.is_animation ? ` · ${t.media.animationTag}` : ''}
+                              {item.year ? ` · ${item.year}` : ''}
+                              {' · '}
+                              {item.match_status}
+                            </p>
+                            <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
+                              {item.fileCount} {t.media.filesWord} · {item.optimizedFileCount} {t.media.optimizedWord}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 pt-2">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingItem(item);
+                                setRematchQuery(item.title);
+                                setRematchResults([]);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                            >
+                              <Wrench className="h-3 w-3" />
+                              <span>{t.media.editRematch}</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>

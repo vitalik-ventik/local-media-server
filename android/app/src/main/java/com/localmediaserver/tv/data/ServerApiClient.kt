@@ -203,7 +203,9 @@ class ServerApiClient(private var baseUrl: String) {
             put("maxVideoBitDepth", 10)
             put("maxWidth", 3840)
             put("maxHeight", 2160)
-            put("supportedAudioCodecs", JSONArray(listOf("aac", "mp3", "ac3", "eac3", "flac", "opus")))
+            // No AC3/E-AC3: Media3 has no software decoder for them, so they depend on the TV's own and
+            // in practice play without sound or stutter. The server converts them to AAC on the fly instead.
+            put("supportedAudioCodecs", JSONArray(listOf("aac", "mp3", "flac", "opus")))
             put("maxAudioChannels", 6)
             put("supportedTextSubtitles", JSONArray(listOf("srt", "subrip", "ass", "ssa", "tx3g", "webvtt")))
             put("supportsBitmapSubtitles", true)

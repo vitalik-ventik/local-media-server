@@ -447,6 +447,7 @@ export interface AdminStrings {
     addCustomFolderBtn: string;
     kpiMovies: string;
     kpiSeries: string;
+    kpiCartoons: string;
     kpiFiles: string;
     kpiSessions: string;
     backgroundJobs: string;
@@ -510,6 +511,12 @@ export interface AdminStrings {
     kindCartoons: string;
     logicalItems: string;
     animationTag: string;
+    playbackWarning: string;
+    playbackOptimized: string;
+    reasonTranscodeVideo: string;
+    reasonTranscodeAudio: string;
+    reasonVideo10bit: string;
+    reasonHeavyBitrate: string;
     filesWord: string;
     optimizedWord: string;
     editRematch: string;
@@ -662,6 +669,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       addCustomFolderBtn: 'Add Custom Folder',
       kpiMovies: 'Movies',
       kpiSeries: 'Series',
+      kpiCartoons: 'Cartoons',
       kpiFiles: 'Indexed Files',
       kpiSessions: 'Active Sessions',
       backgroundJobs: 'Background Jobs',
@@ -725,6 +733,12 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       filterBtn: 'Filter',
       logicalItems: 'Logical Catalog Items',
       animationTag: 'Animation',
+      playbackWarning: 'Will likely play poorly on the TV: {reasons}. Better to optimize it ({done} of {total} files optimized).',
+      playbackOptimized: 'Has an optimized copy that plays smoothly on the TV.',
+      reasonTranscodeVideo: 'the TV cannot decode the video and the server would convert it on the fly',
+      reasonTranscodeAudio: 'audio the TV cannot play (AC3, E-AC3, DTS…), the server converts it on the fly',
+      reasonVideo10bit: '10-bit video that the TV plays unreliably',
+      reasonHeavyBitrate: 'very high bitrate that the network may not keep up with',
       filesWord: 'files',
       optimizedWord: 'optimized',
       editRematch: 'Edit / Rematch',
@@ -876,6 +890,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       addCustomFolderBtn: 'Добавить папку',
       kpiMovies: 'Фильмы',
       kpiSeries: 'Сериалы',
+      kpiCartoons: 'Мультфильмы',
       kpiFiles: 'Файлов в индексе',
       kpiSessions: 'Активные сессии',
       backgroundJobs: 'Фоновые задачи',
@@ -939,6 +954,12 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       filterBtn: 'Найти',
       logicalItems: 'Элементы каталога',
       animationTag: 'Анимация',
+      playbackWarning: 'Скорее всего будет плохо воспроизводиться на ТВ: {reasons}. Лучше оптимизировать (оптимизировано {done} из {total} файлов).',
+      playbackOptimized: 'Есть оптимизированная версия, она будет воспроизводиться на ТВ без проблем.',
+      reasonTranscodeVideo: 'ТВ не умеет декодировать видео, и сервер будет перекодировать его на лету',
+      reasonTranscodeAudio: 'звук, который ТВ не воспроизводит (AC3, E-AC3, DTS…), сервер перекодирует его на лету',
+      reasonVideo10bit: '10-битное видео, ТВ воспроизводит его ненадёжно',
+      reasonHeavyBitrate: 'очень высокий битрейт, сеть может не успевать',
       filesWord: 'файл(ов)',
       optimizedWord: 'оптим.',
       editRematch: 'Правка / Сопоставить',
@@ -1090,6 +1111,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       addCustomFolderBtn: 'Додати теку',
       kpiMovies: 'Фільми',
       kpiSeries: 'Серіали',
+      kpiCartoons: 'Мультфільми',
       kpiFiles: 'Файлів в індексі',
       kpiSessions: 'Активні сесії',
       backgroundJobs: 'Фонові завдання',
@@ -1153,6 +1175,12 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       filterBtn: 'Фільтр',
       logicalItems: 'Елементи каталогу',
       animationTag: 'Анімація',
+      playbackWarning: 'Найімовірніше погано відтворюватиметься на ТВ: {reasons}. Краще оптимізувати (оптимізовано {done} з {total} файлів).',
+      playbackOptimized: 'Є оптимізована версія, вона відтворюватиметься на ТВ без проблем.',
+      reasonTranscodeVideo: 'ТВ не вміє декодувати відео, і сервер перекодовуватиме його на льоту',
+      reasonTranscodeAudio: 'звук, який ТВ не відтворює (AC3, E-AC3, DTS…), сервер перекодовує його на льоту',
+      reasonVideo10bit: '10-бітне відео, ТВ відтворює його ненадійно',
+      reasonHeavyBitrate: 'дуже високий бітрейт, мережа може не встигати',
       filesWord: 'файл(ів)',
       optimizedWord: 'оптим.',
       editRematch: 'Редагувати / Зіставити',
