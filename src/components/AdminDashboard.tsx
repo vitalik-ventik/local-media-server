@@ -19,6 +19,9 @@ import {
   X,
   CheckCircle2,
   AlertTriangle,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -98,8 +101,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newRootDepth, setNewRootDepth] = useState(6);
   const [newRootExcludes, setNewRootExcludes] = useState('');
   const [mediaSearch, setMediaSearch] = useState('');
+  const [mediaKind, setMediaKind] = useState<'ALL' | 'MOVIES' | 'SERIES' | 'CARTOONS'>('ALL');
   // Catalog item dialog in Media & Metadata: its files and the ones ticked for optimization
   const [openItem, setOpenItem] = useState<MediaItemDto | null>(null);
+  // Season groups folded in the item dialog (by group key)
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [itemFiles, setItemFiles] = useState<MediaFileDto[] | null>(null);
   const [checkedFileIds, setCheckedFileIds] = useState<Set<string>>(new Set());
   // Cleanup of titles deleted from disk: the list shown for confirmation, null when the dialog is closed
@@ -110,7 +116,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const loadAll = async () => {
     try {
-      const [infoRes, libsRes, jobsRes, clientsRes, sessRes, diagRes, moviesRes, seriesRes, filesRes] =
+      const [infoRes, libsRes, jobsRes, clientsRes, sessRes, diagRes, moviesRes, seriesRes, cartoonsRes, filesRes] =
         await Promise.all([
           apiFetch<ServerInfo>('/api/v1/server/info'),
           apiFetch<{ libraries: LibraryDto[] }>('/api/v1/libraries'),
@@ -121,6 +127,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           // The admin also sees titles whose files were deleted from disk
           apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/movies?includeMissing=1&limit=100'),
           apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/series?includeMissing=1&limit=100'),
+          // Movies and Series leave cartoons out (they have their own section), so ask for them too
+          apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/cartoons?includeMissing=1&limit=100'),
           apiFetch<{ files: MediaFileDto[] }>('/api/v1/admin/media-files'),
         ]);
       setServerInfo(infoRes);
@@ -129,7 +137,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setClients(clientsRes.clients);
       setSessions(sessRes.sessions);
       setLogs(diagRes.recentLogs || []);
-      setMediaItems([...moviesRes.items, ...seriesRes.items]);
+      setMediaItems([...moviesRes.items, ...seriesRes.items, ...cartoonsRes.items]);
       setMediaFiles(filesRes.files);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load server state.');
@@ -355,6 +363,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setOpenItem(item);
     setItemFiles(null);
     setCheckedFileIds(new Set());
+    setCollapsedGroups(new Set());
     loadItemFiles(item.id);
   };
 
@@ -366,6 +375,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   /** Only originals that are on disk can be optimized */
   const isOptimizable = (f: MediaFileDto) => f.file_kind === 'ORIGINAL' && f.availability === 'AVAILABLE';
+
+  const toggleGroupCollapsed = (key: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const toggleChecked = (ids: string[], checked: boolean) => {
     setCheckedFileIds((prev) => {
@@ -606,13 +624,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return (elapsedMs * (1 - p)) / p;
   };
 
+  // Same sections as the TV client: cartoons are counted only under Cartoons
+  const mediaKindOf = (item: MediaItemDto): 'MOVIES' | 'SERIES' | 'CARTOONS' =>
+    item.is_animation ? 'CARTOONS' : item.type === 'SERIES' ? 'SERIES' : 'MOVIES';
+  const mediaKindCounts = mediaItems.reduce(
+    (acc, item) => {
+      acc[mediaKindOf(item)] += 1;
+      return acc;
+    },
+    { ALL: mediaItems.length, MOVIES: 0, SERIES: 0, CARTOONS: 0 },
+  );
   const mediaQuery = mediaSearch.trim().toLowerCase();
-  const filteredMediaItems = mediaQuery
-    ? mediaItems.filter((item) =>
-        [item.title, item.original_title, item.year ? String(item.year) : '']
-          .some((v) => v && v.toLowerCase().includes(mediaQuery)),
-      )
-    : mediaItems;
+  const filteredMediaItems = mediaItems
+    .filter((item) => mediaKind === 'ALL' || mediaKindOf(item) === mediaKind)
+    .filter(
+      (item) =>
+        !mediaQuery ||
+        [item.title, item.original_title, item.year ? String(item.year) : ''].some(
+          (v) => v && v.toLowerCase().includes(mediaQuery),
+        ),
+    )
+    .sort((a, b) => a.title.localeCompare(b.title));
 
   const activeJobs = jobs.filter((j) => j.status === 'RUNNING' || j.status === 'QUEUED' || j.status === 'CANCELLING');
   const optimizeJobs = jobs.filter((j) => j.job_type === 'OPTIMIZE');
@@ -627,9 +659,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   ] as const;
 
   return (
-    <div className="flex min-h-[calc(100vh-65px)] bg-[#090D16] text-slate-100">
+    <div className="flex h-full bg-[#090D16] text-slate-100">
       {/* Left Sidebar Navigation */}
-      <aside className="hidden w-60 shrink-0 border-r border-slate-800/80 bg-[#0D1320] p-4 md:flex md:flex-col md:justify-between">
+      <aside className="hidden w-60 shrink-0 overflow-y-auto border-r border-slate-800/80 bg-[#0D1320] p-4 md:flex md:flex-col md:justify-between">
         <nav className="space-y-1">
           {navItems.map(([tabKey, label, Icon]) => (
             <button
@@ -1156,6 +1188,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {/* Logical Items Grid */}
               <div>
+                <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label={t.media.logicalItems}>
+                  {(
+                    [
+                      ['ALL', t.media.kindAll],
+                      ['MOVIES', t.media.kindMovies],
+                      ['SERIES', t.media.kindSeries],
+                      ['CARTOONS', t.media.kindCartoons],
+                    ] as const
+                  ).map(([kind, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => setMediaKind(kind)}
+                      aria-pressed={mediaKind === kind}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                        mediaKind === kind
+                          ? 'bg-blue-600 text-white'
+                          : 'border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {label} ({mediaKindCounts[kind]})
+                    </button>
+                  ))}
+                </div>
                 <h2 className="font-display text-base font-semibold text-white mb-3">
                   {t.media.logicalItems} ({filteredMediaItems.length})
                 </h2>
@@ -1477,7 +1533,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             if (e.target === e.currentTarget && !cleanupBusy) setCleanupItems(null);
           }}
         >
-          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
+          <div className="flex h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
             <div className="flex items-start justify-between gap-4 border-b border-slate-800 p-5">
               <div>
                 <h3 className="font-display text-lg font-semibold text-white">{t.media.cleanupTitle}</h3>
@@ -1545,7 +1601,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             if (e.target === e.currentTarget) closeItemDialog();
           }}
         >
-          <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
+          <div className="flex h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
             <div className="flex items-start gap-4 border-b border-slate-800 p-5">
               <MediaPoster
                 src={openItem.posterUrl}
@@ -1586,12 +1642,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {(() => {
               const files = itemFiles ?? [];
               const optimizableIds = files.filter(isOptimizable).map((f) => f.id);
+              const foldableKeys = groupItemFiles(openItem, files)
+                .filter((g) => g.label)
+                .map((g) => g.key);
+              const allCollapsed = foldableKeys.length > 0 && foldableKeys.every((k) => collapsedGroups.has(k));
               return (
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3">
                   <h4 className="font-display text-sm font-semibold text-white">
                     {t.media.itemFilesTitle} ({files.length})
                   </h4>
                   <div className="flex flex-wrap items-center gap-2">
+                    {foldableKeys.length > 1 ? (
+                      <button
+                        onClick={() => setCollapsedGroups(allCollapsed ? new Set() : new Set(foldableKeys))}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                      >
+                        {allCollapsed ? <ChevronsUpDown className="h-3.5 w-3.5" /> : <ChevronsDownUp className="h-3.5 w-3.5" />}
+                        <span>{allCollapsed ? t.media.expandAll : t.media.collapseAll}</span>
+                      </button>
+                    ) : null}
                     <button
                       onClick={() => setCheckedFileIds(new Set(optimizableIds))}
                       disabled={optimizableIds.length === 0}
@@ -1629,10 +1698,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {groupItemFiles(openItem, itemFiles).map((group) => {
                     const groupIds = group.files.filter(isOptimizable).map((f) => f.id);
                     const checkedInGroup = groupIds.filter((id) => checkedFileIds.has(id)).length;
+                    const collapsed = !!group.label && collapsedGroups.has(group.key);
                     return (
                       <div key={group.key}>
                         {group.label ? (
-                          <label className="mb-2 flex cursor-pointer items-start gap-2.5 border-b border-slate-800 pb-2">
+                          <div className={`flex items-start gap-2.5 border-b border-slate-800 pb-2 ${collapsed ? '' : 'mb-2'}`}>
+                            <button
+                              type="button"
+                              onClick={() => toggleGroupCollapsed(group.key)}
+                              aria-expanded={!collapsed}
+                              aria-label={collapsed ? t.media.expandGroup : t.media.collapseGroup}
+                              className="-ml-1 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                            >
+                              <ChevronDown className={`h-4 w-4 transition-transform ${collapsed ? '-rotate-90' : ''}`} />
+                            </button>
                             <input
                               type="checkbox"
                               className="mt-0.5 h-4 w-4 accent-blue-500"
@@ -1642,8 +1721,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 if (el) el.indeterminate = checkedInGroup > 0 && checkedInGroup < groupIds.length;
                               }}
                               onChange={(e) => toggleChecked(groupIds, e.target.checked)}
+                              aria-label={group.label}
                             />
-                            <span className="min-w-0">
+                            <span
+                              className="min-w-0 flex-1 cursor-pointer select-none"
+                              onClick={() => toggleGroupCollapsed(group.key)}
+                            >
                               <span className="block text-sm font-semibold text-white">
                                 {group.label}
                                 <span className="ml-2 font-mono text-xs font-normal text-slate-500">
@@ -1656,9 +1739,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 </span>
                               ))}
                             </span>
-                          </label>
+                          </div>
                         ) : null}
-                        <div className="divide-y divide-slate-800/60">
+                        <div className={`divide-y divide-slate-800/60 ${collapsed ? 'hidden' : ''}`}>
                           {group.files.map((f) => (
                             <div key={f.id} className="flex items-center gap-3 py-2 text-xs">
                               <input
@@ -1723,7 +1806,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Modal: FFprobe Stream Inspector */}
       {selectedFile ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-4">
+          <div className="h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-4">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="font-display text-lg font-semibold text-white">{selectedFile.file_name}</h3>
@@ -1813,7 +1896,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Modal: Manual Metadata Edit & TMDB Rematch */}
       {editingItem ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-5">
+          <div className="h-[85vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-5">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-semibold text-white">{t.modals.editTitle}</h3>
               <button

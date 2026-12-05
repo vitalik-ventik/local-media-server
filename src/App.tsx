@@ -38,9 +38,10 @@ export function App() {
   const header = HEADER_TRANSLATIONS[locale];
 
   return (
-    <div className="min-h-screen bg-[#090D16] text-slate-100">
+    // The header stays put: each workspace scrolls inside the space below it
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#090D16] text-slate-100">
       {/* 3-Zone Top Bar Contract */}
-      <header className="flex items-center justify-between gap-6 border-b border-slate-800/90 bg-[#0D1320] px-6 py-3.5">
+      <header className="flex shrink-0 items-center justify-between gap-6 border-b border-slate-800/90 bg-[#0D1320] px-6 py-3.5">
         <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
           {header.brand}
         </span>
@@ -118,21 +119,23 @@ export function App() {
         </div>
       </header>
 
-      {workspace === 'ADMIN' ? (
-        <AdminDashboard
-          locale={locale}
-          onChangeLocale={handleLocaleChange}
-          onOpenTvClient={() => setWorkspace('TV')}
-        />
-      ) : workspace === 'TV' ? (
-        <TvPlayerApp
-          locale={locale}
-          onChangeLocale={handleLocaleChange}
-          onOpenAdmin={() => setWorkspace('ADMIN')}
-        />
-      ) : (
-        <AndroidPlayerPreview locale={locale} />
-      )}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {workspace === 'ADMIN' ? (
+          <AdminDashboard
+            locale={locale}
+            onChangeLocale={handleLocaleChange}
+            onOpenTvClient={() => setWorkspace('TV')}
+          />
+        ) : workspace === 'TV' ? (
+          <TvPlayerApp
+            locale={locale}
+            onChangeLocale={handleLocaleChange}
+            onOpenAdmin={() => setWorkspace('ADMIN')}
+          />
+        ) : (
+          <AndroidPlayerPreview locale={locale} />
+        )}
+      </div>
     </div>
   );
 }

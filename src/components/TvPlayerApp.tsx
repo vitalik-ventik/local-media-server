@@ -376,7 +376,7 @@ export const TvPlayerApp: React.FC<TvPlayerAppProps> = ({
   );
 
   return (
-    <div ref={containerRef} className="min-h-[calc(100vh-65px)] bg-[#090D16] text-slate-100">
+    <div ref={containerRef} className="min-h-full bg-[#090D16] text-slate-100">
       {/* TV Section Bar */}
       <div className="border-b border-slate-800/80 bg-[#0D1320] px-6 py-3">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4">

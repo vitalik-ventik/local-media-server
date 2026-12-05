@@ -504,6 +504,10 @@ export interface AdminStrings {
     subtitle: string;
     filterPlaceholder: string;
     filterBtn: string;
+    kindAll: string;
+    kindMovies: string;
+    kindSeries: string;
+    kindCartoons: string;
     logicalItems: string;
     animationTag: string;
     filesWord: string;
@@ -521,6 +525,10 @@ export interface AdminStrings {
     itemFilesTitle: string;
     selectAll: string;
     clearSelection: string;
+    collapseAll: string;
+    expandAll: string;
+    collapseGroup: string;
+    expandGroup: string;
     optimizeSelected: string;
     seasonLabel: string;
     otherFiles: string;
@@ -710,6 +718,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       title: 'Media & Metadata',
       subtitle: 'Inspect logical items, FFprobe technical streams, external SRT sidecars, and manual overrides.',
       filterPlaceholder: 'Filter files or titles...',
+      kindAll: 'All',
+      kindMovies: 'Movies',
+      kindSeries: 'Series',
+      kindCartoons: 'Cartoons',
       filterBtn: 'Filter',
       logicalItems: 'Logical Catalog Items',
       animationTag: 'Animation',
@@ -728,6 +740,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       itemFilesTitle: 'Files',
       selectAll: 'Select all',
       clearSelection: 'Clear selection',
+      collapseAll: 'Collapse all',
+      expandAll: 'Expand all',
+      collapseGroup: 'Collapse',
+      expandGroup: 'Expand',
       optimizeSelected: 'Optimize selected',
       seasonLabel: 'Season',
       otherFiles: 'Other files',
@@ -916,6 +932,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       title: 'Медиа и метаданные',
       subtitle: 'Просмотр элементов каталога, дорожек FFprobe, внешних субтитров SRT и ручных правок.',
       filterPlaceholder: 'Фильтр по файлам и названиям...',
+      kindAll: 'Все',
+      kindMovies: 'Фильмы',
+      kindSeries: 'Сериалы',
+      kindCartoons: 'Мультфильмы',
       filterBtn: 'Найти',
       logicalItems: 'Элементы каталога',
       animationTag: 'Анимация',
@@ -934,6 +954,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       itemFilesTitle: 'Файлы',
       selectAll: 'Выбрать все',
       clearSelection: 'Снять выделение',
+      collapseAll: 'Свернуть все',
+      expandAll: 'Развернуть все',
+      collapseGroup: 'Свернуть',
+      expandGroup: 'Развернуть',
       optimizeSelected: 'Оптимизировать отмеченные',
       seasonLabel: 'Сезон',
       otherFiles: 'Прочие файлы',
@@ -1122,6 +1146,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       title: 'Медіа та метадані',
       subtitle: 'Перегляд елементів каталогу, технічних потоків FFprobe, зовнішніх SRT та ручних правок.',
       filterPlaceholder: 'Фільтр за файлами чи назвами...',
+      kindAll: 'Усі',
+      kindMovies: 'Фільми',
+      kindSeries: 'Серіали',
+      kindCartoons: 'Мультфільми',
       filterBtn: 'Фільтр',
       logicalItems: 'Елементи каталогу',
       animationTag: 'Анімація',
@@ -1140,6 +1168,10 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       itemFilesTitle: 'Файли',
       selectAll: 'Вибрати всі',
       clearSelection: 'Зняти виділення',
+      collapseAll: 'Згорнути все',
+      expandAll: 'Розгорнути все',
+      collapseGroup: 'Згорнути',
+      expandGroup: 'Розгорнути',
       optimizeSelected: 'Оптимізувати позначені',
       seasonLabel: 'Сезон',
       otherFiles: 'Інші файли',
