@@ -629,13 +629,14 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       .prepare(`SELECT s.* FROM seasons s WHERE s.series_id = ? AND ${PRESENT_SEASON_SQL} ORDER BY s.season_number ASC`)
       .all(seriesId) as any[];
 
+  // Cartoons have their own section: Movies and Series leave out animated films and series.
   router.get('/catalog/movies', (req, res) => {
     const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
       .prepare(
-        `SELECT mi.* FROM media_items mi WHERE mi.type = 'MOVIE' AND ${presentItemsFilter(req)}
+        `SELECT mi.* FROM media_items mi WHERE mi.type = 'MOVIE' AND mi.is_animation = 0 AND ${presentItemsFilter(req)}
          ORDER BY mi.title ASC, mi.id ASC LIMIT ? OFFSET ?`,
       )
       .all(limit, offset) as any[];
@@ -648,7 +649,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
       .prepare(
-        `SELECT mi.* FROM media_items mi WHERE mi.type = 'SERIES' AND ${presentItemsFilter(req)}
+        `SELECT mi.* FROM media_items mi WHERE mi.type = 'SERIES' AND mi.is_animation = 0 AND ${presentItemsFilter(req)}
          ORDER BY mi.title ASC, mi.id ASC LIMIT ? OFFSET ?`,
       )
       .all(limit, offset) as any[];
@@ -898,11 +899,16 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     requireAdmin,
     asyncHandler(async (req, res) => {
       const q = String(req.query.q || '').trim();
-      const type = req.query.type === 'SERIES' ? 'SERIES' : 'MOVIE';
+      // Movies and series both, unless the caller asks for one: cartoons and mini-series are
+      // often scanned as the other type.
+      const type = req.query.type === 'SERIES' ? 'SERIES' : req.query.type === 'MOVIE' ? 'MOVIE' : 'ANY';
       const year = req.query.year ? Number(req.query.year) : null;
       const lang = getRequestLang(req);
       if (!q) throw new AppError('VALIDATION_ERROR', 'Query q is required.');
       const results = await tmdbProvider.search(q, type, year, lang);
+      if (results.length === 0 && tmdbProvider.lastAuthError) {
+        throw new AppError('METADATA_PROVIDER_ERROR', tmdbProvider.lastAuthError, 502);
+      }
       res.json({ configured: tmdbProvider.isConfigured(), results });
     }),
   );
@@ -918,10 +924,14 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       if (!tmdbId) throw new AppError('VALIDATION_ERROR', 'tmdbId is required.');
 
       const lang = normalizeMetaLang(rawLang || configManager.getConfig().uiLanguage);
-      const targetType = type === 'SERIES' ? 'SERIES' : item.type;
+      const targetType = type === 'SERIES' || type === 'MOVIE' ? type : item.type;
       const details = await tmdbProvider.getDetails(Number(tmdbId), targetType, lang);
       if (!details) {
-        throw new AppError('METADATA_PROVIDER_ERROR', 'Could not retrieve TMDB metadata (check API key/network).', 502);
+        throw new AppError(
+          'METADATA_PROVIDER_ERROR',
+          tmdbProvider.lastAuthError || 'Could not retrieve TMDB metadata (check API key/network).',
+          502,
+        );
       }
 
       const posterId = await tmdbProvider.cacheArtwork(db, 'POSTER', details.posterPath);

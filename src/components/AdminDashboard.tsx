@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Database,
@@ -16,6 +16,9 @@ import {
   Square,
   Trash2,
   Wrench,
+  X,
+  CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -160,11 +163,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => clearInterval(timer);
   }, [hasRunningJob]);
 
+  // One timer for the success toast, so a new message gets its full 5 seconds
+  const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashStatus = (msg: string) => {
     setErrorBanner(null);
     setStatusMessage(msg);
-    setTimeout(() => setStatusMessage(null), 5000);
+    if (statusTimer.current) clearTimeout(statusTimer.current);
+    statusTimer.current = setTimeout(() => setStatusMessage(null), 5000);
   };
+  useEffect(() => () => {
+    if (statusTimer.current) clearTimeout(statusTimer.current);
+  }, []);
 
   const handleGenerateSample = async () => {
     setBusySample(true);
@@ -434,23 +443,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!editingItem || !rematchQuery.trim()) return;
     try {
       const res = await apiFetch<{ configured: boolean; results: any[] }>(
-        `/api/v1/admin/metadata/search?q=${encodeURIComponent(rematchQuery)}&type=${editingItem.type}`,
+        `/api/v1/admin/metadata/search?q=${encodeURIComponent(rematchQuery)}`,
       );
       setRematchResults(res.results);
       if (!res.configured) {
         setErrorBanner(t.messages.tmdbMissing);
+      } else if (res.results.length === 0) {
+        flashStatus(t.messages.tmdbNoResults);
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'TMDB search failed.');
     }
   };
 
-  const handleApplyRematch = async (tmdbId: number) => {
+  const handleApplyRematch = async (tmdbId: number, mediaType: 'MOVIE' | 'SERIES') => {
     if (!editingItem) return;
     try {
       await apiFetch(`/api/v1/admin/media-items/${editingItem.id}/rematch`, {
         method: 'POST',
-        body: JSON.stringify({ tmdbId, type: editingItem.type }),
+        body: JSON.stringify({ tmdbId, type: mediaType }),
       });
       setEditingItem(null);
       setRematchResults([]);
@@ -668,17 +679,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             ))}
           </div>
 
-          {/* Alerts */}
-          {statusMessage ? (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/40 px-4 py-3 text-sm text-emerald-200">
-              {statusMessage}
-            </div>
-          ) : null}
-          {errorBanner ? (
-            <div className="rounded-lg border border-red-500/30 bg-red-950/40 px-4 py-3 text-sm text-red-200">
-              {errorBanner}
-            </div>
-          ) : null}
+          {/* Alerts: toasts in the top-right corner, over the page instead of pushing it down.
+              Success disappears by itself; an error stays until closed. */}
+          <div
+            className="pointer-events-none fixed right-4 top-4 z-[60] flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2"
+            aria-live="polite"
+          >
+            {statusMessage ? (
+              <div
+                role="status"
+                className="pointer-events-auto flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-950/95 px-4 py-3 text-sm text-emerald-100 shadow-xl shadow-black/40 backdrop-blur"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span className="flex-1 break-words">{statusMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => setStatusMessage(null)}
+                  aria-label={t.modals.close}
+                  className="shrink-0 rounded p-0.5 text-emerald-300 hover:bg-emerald-900 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : null}
+            {errorBanner ? (
+              <div
+                role="alert"
+                className="pointer-events-auto flex items-start gap-3 rounded-lg border border-red-500/40 bg-red-950/95 px-4 py-3 text-sm text-red-100 shadow-xl shadow-black/40 backdrop-blur"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span className="flex-1 break-words">{errorBanner}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  aria-label={t.modals.close}
+                  className="shrink-0 rounded p-0.5 text-red-300 hover:bg-red-900 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : null}
+          </div>
 
           {/* ==================== TAB: DASHBOARD ==================== */}
           {activeTab === 'DASHBOARD' ? (
@@ -1281,6 +1322,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <form
                 onSubmit={handleSaveSettings}
+                autoComplete="off"
                 className="grid grid-cols-1 gap-5 rounded-xl border border-slate-800 bg-[#111827] p-6 md:grid-cols-2"
               >
                 <div>
@@ -1349,6 +1391,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="md:col-span-2">
                   <label className="block text-xs text-slate-400 mb-1">{t.settings.optimizedDir}</label>
                   <input
+                    autoComplete="off"
                     value={settings.optimizedDir ?? ''}
                     onChange={(e) => setSettings({ ...settings, optimizedDir: e.target.value })}
                     placeholder={pathsInfo?.dataDir ? `${pathsInfo.dataDir}${pathsInfo.dataDir.includes('\\') ? '\\' : '/'}optimized` : ''}
@@ -1362,11 +1405,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </label>
                   <input
                     type="password"
+                    autoComplete="new-password"
+                    data-1p-ignore
+                    data-lpignore="true"
                     value={tmdbKeyDraft}
                     onChange={(e) => setTmdbKeyDraft(e.target.value)}
                     placeholder={t.settings.tmdbPlaceholder}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
+                  {settings.tmdbConfigured && settings.tmdbKeyFormatValid === false ? (
+                    <p className="mt-1 text-xs text-amber-400">{t.settings.tmdbKeyMalformed}</p>
+                  ) : null}
                 </div>
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">{t.settings.optimizationMode}</label>
@@ -1386,6 +1435,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </label>
                   <input
                     type="password"
+                    autoComplete="new-password"
+                    data-1p-ignore
+                    data-lpignore="true"
                     value={adminPinDraft}
                     onChange={(e) => setAdminPinDraft(e.target.value)}
                     placeholder={t.settings.pinPlaceholder}
@@ -1840,17 +1892,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="space-y-2 max-h-48 overflow-y-auto">
                   {rematchResults.map((r) => (
                     <div
-                      key={r.tmdbId}
+                      key={`${r.mediaType}-${r.tmdbId}`}
                       className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-xs"
                     >
                       <div>
                         <p className="font-medium text-white">
                           {r.title} {r.year ? `(${r.year})` : ''}
                         </p>
+                        <p className="text-slate-500">
+                          {r.mediaType === 'SERIES' ? t.modals.typeSeries : t.modals.typeMovie}
+                          {r.isAnimation ? ` · ${t.media.animationTag}` : ''}
+                        </p>
                         <p className="text-slate-400 line-clamp-1">{r.overview}</p>
                       </div>
                       <button
-                        onClick={() => handleApplyRematch(r.tmdbId)}
+                        onClick={() => handleApplyRematch(r.tmdbId, r.mediaType)}
                         className="rounded bg-blue-600 px-2.5 py-1 text-white hover:bg-blue-500 shrink-0 ml-3"
                       >
                         {t.modals.selectBtn}

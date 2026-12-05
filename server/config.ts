@@ -21,6 +21,12 @@ export interface ServerPaths {
   backupsDir: string;
 }
 
+/** TMDB's v3 "API Key" (32 hex characters) or its v4 "API Read Access Token" (a JWT). */
+export function isTmdbCredentialFormat(key: string): boolean {
+  const k = key.trim();
+  return /^[0-9a-f]{32}$/i.test(k) || /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/.test(k);
+}
+
 export function resolveServerPaths(dataDir: string, customOptimizedDir?: string): ServerPaths {
   const abs = path.resolve(dataDir);
   const optimizedDir = customOptimizedDir?.trim() ? path.resolve(customOptimizedDir.trim()) : path.join(abs, 'optimized');
@@ -178,6 +184,7 @@ export class ConfigManager {
 
   public getRedactedConfig(): Omit<ServerConfig, 'tmdbApiKey' | 'adminPin'> & {
     tmdbConfigured: boolean;
+    tmdbKeyFormatValid: boolean;
     adminPinConfigured: boolean;
   } {
     const { tmdbApiKey, adminPin, ...rest } = this.config;
@@ -185,6 +192,7 @@ export class ConfigManager {
       ...rest,
       optimizationProfile: { ...this.config.optimizationProfile },
       tmdbConfigured: Boolean(tmdbApiKey && tmdbApiKey.trim().length > 0),
+      tmdbKeyFormatValid: isTmdbCredentialFormat(tmdbApiKey || ''),
       adminPinConfigured: Boolean(adminPin && adminPin.trim().length > 0),
     };
   }
@@ -194,6 +202,16 @@ export class ConfigManager {
   }
 
   public updateConfig(patch: Partial<ServerConfig>): ServerConfig {
+    // A browser that takes the settings page for a login form autofills a saved password into
+    // the key field; refuse anything that is not shaped like a TMDB credential.
+    if (typeof patch.tmdbApiKey === 'string') {
+      patch = { ...patch, tmdbApiKey: patch.tmdbApiKey.trim() };
+      if (patch.tmdbApiKey && !isTmdbCredentialFormat(patch.tmdbApiKey)) {
+        throw new Error(
+          'This does not look like a TMDB key: expected the 32-character "API Key" or the long "API Read Access Token".',
+        );
+      }
+    }
     const next: ServerConfig = {
       ...this.config,
       ...patch,

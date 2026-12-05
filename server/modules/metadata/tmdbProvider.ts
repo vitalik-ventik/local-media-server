@@ -24,6 +24,11 @@ export function toTmdbLanguage(lang: SupportedMetaLang): string {
   }
 }
 
+/** TMDB's v4 "API Read Access Token" is a JWT; the v3 "API key" is 32 hex characters. */
+export function isReadAccessToken(key: string): boolean {
+  return /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/.test(key.trim());
+}
+
 export interface CastMemberResult {
   tmdbPersonId: number;
   name: string;
@@ -45,6 +50,8 @@ export interface MetadataSearchResult {
   isAnimation: boolean;
   posterPath: string | null;
   backdropPath: string | null;
+  /** TMDB popularity, only on search results: orders merged movie and series answers. */
+  popularity?: number;
   cast?: CastMemberResult[];
 }
 
@@ -104,29 +111,66 @@ export class TmdbProvider {
     return this.getApiKey().trim().length > 0;
   }
 
+  /** Set when TMDB last rejected the key (HTTP 401), cleared by the next accepted request. */
+  public lastAuthError: string | null = null;
+
+  /**
+   * GET a TMDB API path. Accepts both kinds of credential TMDB hands out: the short v3 "API key"
+   * (sent as ?api_key=) and the long v4 "API Read Access Token" (a JWT, sent as a Bearer header).
+   */
+  private async apiGet(apiPath: string, params: Record<string, string>): Promise<Response> {
+    const key = this.getApiKey().trim();
+    const url = new URL(`https://api.themoviedb.org/3/${apiPath}`);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (isReadAccessToken(key)) {
+      headers.authorization = `Bearer ${key}`;
+    } else {
+      url.searchParams.set('api_key', key);
+    }
+    await this.throttle();
+    const res = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(8000) });
+    if (res.status === 401) {
+      this.lastAuthError = 'TMDB rejected the API key (HTTP 401). Check the key in server settings.';
+      logger.warn('metadata', 'TMDB_AUTH_ERROR', this.lastAuthError);
+    } else if (res.ok) {
+      this.lastAuthError = null;
+    }
+    return res;
+  }
+
+  /**
+   * Search TMDB for [query]. [type] picks movies or series; 'ANY' asks both and merges the
+   * answers by popularity, so an item filed under the wrong type (a cartoon film scanned as a
+   * series, a mini-series scanned as a film) is still found.
+   */
   public async search(
     query: string,
-    type: MediaType,
+    type: MediaType | 'ANY',
     year?: number | null,
     lang: SupportedMetaLang = 'en',
   ): Promise<MetadataSearchResult[]> {
-    const apiKey = this.getApiKey().trim();
-    if (!apiKey) {
+    if (type === 'ANY') {
+      const [movies, series] = await Promise.all([
+        this.search(query, 'MOVIE', year, lang),
+        this.search(query, 'SERIES', year, lang),
+      ]);
+      return [...movies, ...series]
+        .sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0))
+        .slice(0, 20);
+    }
+
+    if (!this.isConfigured()) {
       return [];
     }
 
-    const endpoint = type === 'SERIES' ? 'search/tv' : 'search/movie';
-    const url = new URL(`https://api.themoviedb.org/3/${endpoint}`);
-    url.searchParams.set('api_key', apiKey);
-    url.searchParams.set('query', query);
-    url.searchParams.set('language', toTmdbLanguage(lang));
+    const params: Record<string, string> = { query, language: toTmdbLanguage(lang) };
     if (year) {
-      url.searchParams.set(type === 'SERIES' ? 'first_air_date_year' : 'year', String(year));
+      params[type === 'SERIES' ? 'first_air_date_year' : 'year'] = String(year);
     }
 
     try {
-      await this.throttle();
-      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+      const res = await this.apiGet(type === 'SERIES' ? 'search/tv' : 'search/movie', params);
       if (!res.ok) {
         logger.warn('metadata', 'TMDB_HTTP_ERROR', `TMDB search failed with status ${res.status}`);
         return [];
@@ -160,6 +204,7 @@ export class TmdbProvider {
           isAnimation,
           posterPath: item.poster_path ? String(item.poster_path) : null,
           backdropPath: item.backdrop_path ? String(item.backdrop_path) : null,
+          popularity: Number(item.popularity) || 0,
         };
       });
     } catch (err) {
@@ -190,18 +235,13 @@ export class TmdbProvider {
       }
     }
 
-    const apiKey = this.getApiKey().trim();
-    if (!apiKey) return null;
-
-    const endpoint = type === 'SERIES' ? `tv/${tmdbId}` : `movie/${tmdbId}`;
-    const url = new URL(`https://api.themoviedb.org/3/${endpoint}`);
-    url.searchParams.set('api_key', apiKey);
-    url.searchParams.set('language', toTmdbLanguage(lang));
-    url.searchParams.set('append_to_response', type === 'SERIES' ? 'credits,aggregate_credits' : 'credits');
+    if (!this.isConfigured()) return null;
 
     try {
-      await this.throttle();
-      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+      const res = await this.apiGet(type === 'SERIES' ? `tv/${tmdbId}` : `movie/${tmdbId}`, {
+        language: toTmdbLanguage(lang),
+        append_to_response: type === 'SERIES' ? 'credits,aggregate_credits' : 'credits',
+      });
       if (!res.ok) return null;
       const item = (await res.json()) as any;
       const genres: string[] = Array.isArray(item.genres)
@@ -286,16 +326,10 @@ export class TmdbProvider {
       }
     }
 
-    const apiKey = this.getApiKey().trim();
-    if (!apiKey) return null;
-
-    const url = new URL(`https://api.themoviedb.org/3/tv/${tvId}/season/${seasonNumber}`);
-    url.searchParams.set('api_key', apiKey);
-    url.searchParams.set('language', toTmdbLanguage(lang));
+    if (!this.isConfigured()) return null;
 
     try {
-      await this.throttle();
-      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+      const res = await this.apiGet(`tv/${tvId}/season/${seasonNumber}`, { language: toTmdbLanguage(lang) });
       if (res.status === 404) {
         fs.mkdirSync(baseCacheDir, { recursive: true });
         fs.writeFileSync(cacheFile, JSON.stringify({ notFound: true }), 'utf-8');

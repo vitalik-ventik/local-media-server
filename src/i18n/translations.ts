@@ -565,6 +565,7 @@ export interface AdminStrings {
     configured: string;
     notConfigured: string;
     tmdbPlaceholder: string;
+    tmdbKeyMalformed: string;
     completionThreshold: string;
     optimizationMode: string;
     optOff: string;
@@ -600,6 +601,8 @@ export interface AdminStrings {
     saveManual: string;
     searchTmdbProvider: string;
     searchTmdbBtn: string;
+    typeMovie: string;
+    typeSeries: string;
     selectBtn: string;
   };
   messages: {
@@ -615,6 +618,7 @@ export interface AdminStrings {
     optimizeQueued: string;
     optimizedDeleted: string;
     tmdbMissing: string;
+    tmdbNoResults: string;
     rematched: string;
     manualSaved: string;
     settingsSaved: string;
@@ -769,6 +773,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       configured: 'Configured',
       notConfigured: 'Not configured',
       tmdbPlaceholder: 'Enter new TMDB v3 API key to update',
+      tmdbKeyMalformed: 'The saved key does not look like a TMDB key: the browser may have filled in a saved password. Paste the key from themoviedb.org again.',
       completionThreshold: 'Completion Threshold (0.50 - 0.99)',
       optimizationMode: 'Optimization Mode',
       optOff: 'Off',
@@ -804,6 +809,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       saveManual: 'Save Manual Correction',
       searchTmdbProvider: 'Search TMDB Provider',
       searchTmdbBtn: 'Search TMDB',
+      typeMovie: 'Movie',
+      typeSeries: 'Series',
       selectBtn: 'Select',
     },
     messages: {
@@ -819,6 +826,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       optimizeQueued: 'Pre-optimization job queued.',
       optimizedDeleted: 'Generated optimized copy deleted (source file untouched).',
       tmdbMissing: 'TMDB API key is not configured in Settings; you can still edit metadata manually.',
+      tmdbNoResults: 'Nothing found on TMDB among movies or series.',
       rematched: 'Metadata rematched and locked against automatic rescans.',
       manualSaved: 'Manual metadata corrections saved.',
       settingsSaved: 'Server configuration saved.',
@@ -971,6 +979,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       configured: 'Настроен',
       notConfigured: 'Не настроен',
       tmdbPlaceholder: 'Введите новый TMDB v3 API-ключ для обновления',
+      tmdbKeyMalformed: 'Сохранённый ключ не похож на ключ TMDB — возможно, браузер подставил сохранённый пароль. Вставьте ключ с themoviedb.org заново.',
       completionThreshold: 'Порог завершения просмотра (0.50 - 0.99)',
       optimizationMode: 'Режим оптимизации',
       optOff: 'Выключен',
@@ -1006,6 +1015,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       saveManual: 'Сохранить вручную',
       searchTmdbProvider: 'Поиск в TMDB',
       searchTmdbBtn: 'Найти в TMDB',
+      typeMovie: 'Фильм',
+      typeSeries: 'Сериал',
       selectBtn: 'Выбрать',
     },
     messages: {
@@ -1021,6 +1032,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       optimizeQueued: 'Задача оптимизации добавлена в очередь.',
       optimizedDeleted: 'Оптимизированная копия удалена (оригинал сохранён).',
       tmdbMissing: 'API-ключ TMDB не указан в настройках; метаданные можно отредактировать вручную.',
+      tmdbNoResults: 'В TMDB ничего не найдено ни среди фильмов, ни среди сериалов.',
       rematched: 'Метаданные обновлены и зафиксированы от перезаписи.',
       manualSaved: 'Ручные исправления сохранены.',
       settingsSaved: 'Конфигурация сервера сохранена.',
@@ -1173,6 +1185,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       configured: 'Налаштовано',
       notConfigured: 'Не налаштовано',
       tmdbPlaceholder: 'Введіть новий TMDB v3 API-ключ',
+      tmdbKeyMalformed: 'Збережений ключ не схожий на ключ TMDB — можливо, браузер підставив збережений пароль. Вставте ключ з themoviedb.org заново.',
       completionThreshold: 'Поріг завершення перегляду (0.50 - 0.99)',
       optimizationMode: 'Режим оптимізації',
       optOff: 'Вимкнено',
@@ -1208,6 +1221,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       saveManual: 'Зберегти вручну',
       searchTmdbProvider: 'Пошук у TMDB',
       searchTmdbBtn: 'Знайти у TMDB',
+      typeMovie: 'Фільм',
+      typeSeries: 'Серіал',
       selectBtn: 'Обрати',
     },
     messages: {
@@ -1223,6 +1238,7 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       optimizeQueued: 'Завдання оптимізації додано до черги.',
       optimizedDeleted: 'Оптимізовану копію видалено (оригінал збережено).',
       tmdbMissing: 'API-ключ TMDB не налаштовано; ви все одно можете редагувати метадані вручну.',
+      tmdbNoResults: 'У TMDB нічого не знайдено ні серед фільмів, ні серед серіалів.',
       rematched: 'Метадані зіставлено та зафіксовано від автоперезапису.',
       manualSaved: 'Ручні виправлення збережено.',
       settingsSaved: 'Конфігурацію сервера збережено.',

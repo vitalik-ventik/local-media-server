@@ -96,6 +96,13 @@ export class LibraryEnricher {
     if (!loc && workingItem.tmdb_id && this.tmdb.isConfigured()) {
       const details = await this.tmdb.getDetails(Number(workingItem.tmdb_id), workingItem.type, lang, { refresh });
       if (details) {
+        // TMDB says it is animation: file it under Cartoons (an admin's own choice is kept).
+        if (details.isAnimation && !workingItem.is_animation && !workingItem.manual_lock) {
+          this.db
+            .prepare('UPDATE media_items SET is_animation = 1, updated_at = ? WHERE id = ?')
+            .run(new Date().toISOString(), workingItem.id);
+          workingItem = { ...workingItem, is_animation: 1 };
+        }
         let resolvedOverview = details.overview?.trim() || '';
         if (!resolvedOverview && lang !== 'en') {
           const enDetails = await this.tmdb.getDetails(Number(workingItem.tmdb_id), workingItem.type, 'en', { refresh });

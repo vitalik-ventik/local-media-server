@@ -46,10 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -146,6 +148,20 @@ fun TvApp(
         var settingsConnectResult by remember { mutableStateOf<Boolean?>(null) }
 
         var activeTab by remember { mutableStateOf(TvTab.HOME) }
+        // Picking a section in the side menu hands focus to the page, which collapses the menu.
+        // Bumped on every pick (even of the current section) so the effect below runs each time.
+        val contentFocusRequester = remember { FocusRequester() }
+        var railHasFocus by remember { mutableStateOf(false) }
+        var focusContentRequest by remember { mutableIntStateOf(0) }
+        val focusManager = LocalFocusManager.current
+        LaunchedEffect(focusContentRequest) {
+            if (focusContentRequest == 0) return@LaunchedEffect
+            // Let the new section compose (and lay out its first cards) before moving focus there
+            delay(CONTENT_FOCUS_DELAY_MS)
+            runCatching { contentFocusRequester.requestFocus() }
+            // A page with nothing focusable yet keeps focus in the menu: step right as a fallback
+            if (railHasFocus) focusManager.moveFocus(FocusDirection.Right)
+        }
         var selectedItemId by remember { mutableStateOf<String?>(null) }
         var activePlayback by remember { mutableStateOf<ActivePlaybackRequest?>(null) }
         var progressVersion by remember { mutableIntStateOf(0) }
@@ -415,6 +431,8 @@ fun TvApp(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(start = CONTENT_START, end = SAFE_END - FOCUS_ROOM, top = SAFE_TOP - FOCUS_ROOM)
+                        .focusRequester(contentFocusRequester)
+                        .focusGroup()
                 ) {
                     val onFocusRestored = { restoreFocusKey = null }
                     when (activeTab) {
@@ -562,9 +580,11 @@ fun TvApp(
                     activeTab = activeTab,
                     serverName = connectedServerName,
                     updateAvailable = availRelease != null,
+                    onFocusChange = { railHasFocus = it },
                     onSelect = { tab ->
                         if (activeTab != tab) restoreFocusKey = null
                         activeTab = tab
+                        focusContentRequest++
                     }
                 )
             }
@@ -575,6 +595,7 @@ fun TvApp(
 }
 
 private const val SEARCH_DEBOUNCE_MS = 350L
+private const val CONTENT_FOCUS_DELAY_MS = 80L
 private const val HERO_SETTLE_MS = 250L
 private val CW_WIDTH = 208.dp
 private val EPISODE_WIDTH = 196.dp
@@ -830,6 +851,7 @@ private fun SideRail(
     activeTab: TvTab,
     serverName: String?,
     updateAvailable: Boolean,
+    onFocusChange: (Boolean) -> Unit,
     onSelect: (TvTab) -> Unit
 ) {
     val requesters = remember { TvTab.entries.associateWith { FocusRequester() } }
@@ -852,7 +874,10 @@ private fun SideRail(
                 } else Modifier
             )
             .padding(start = 22.dp, end = if (expanded) 28.dp else 22.dp, top = SAFE_TOP, bottom = SAFE_BOTTOM)
-            .onFocusChanged { expanded = it.hasFocus }
+            .onFocusChanged {
+                expanded = it.hasFocus
+                onFocusChange(it.hasFocus)
+            }
             .focusProperties { enter = { requesters.getValue(activeTab) } }
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(8.dp)

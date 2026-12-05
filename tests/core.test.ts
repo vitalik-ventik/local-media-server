@@ -724,7 +724,7 @@ describe('Localized metadata descriptions and actor cast caching', () => {
     fs.mkdirSync(configDir, { recursive: true });
 
     const configManager = new ConfigManager(configDir);
-    configManager.updateConfig({ tmdbApiKey: 'test-tmdb-key' });
+    configManager.updateConfig({ tmdbApiKey: '0123456789abcdef0123456789abcdef' });
     const paths = configManager.getPaths();
     const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
     const tmdbProvider = new TmdbProvider(
