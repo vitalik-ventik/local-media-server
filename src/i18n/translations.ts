@@ -452,6 +452,10 @@ export interface AdminStrings {
     backgroundJobs: string;
     noJobs: string;
     stopBtn: string;
+    jobRunningFor: string;
+    jobTook: string;
+    /** {time} is replaced with the estimate */
+    jobTimeLeft: string;
     activeClients: string;
     noClients: string;
     recentEvents: string;
@@ -514,6 +518,24 @@ export interface AdminStrings {
     colActions: string;
     inspectFfprobe: string;
     optimizeCopy: string;
+    itemFilesTitle: string;
+    selectAll: string;
+    clearSelection: string;
+    optimizeSelected: string;
+    seasonLabel: string;
+    otherFiles: string;
+    noFiles: string;
+    hasOptimizedCopy: string;
+    loadingFiles: string;
+    noItemsFound: string;
+    cleanupMissingBtn: string;
+    cleanupTitle: string;
+    cleanupDesc: string;
+    cleanupNone: string;
+    cleanupConfirm: string;
+    cleanupCopies: string;
+    cleanupDeletedFiles: string;
+    cleanupDone: string;
   };
   optimization: {
     title: string;
@@ -537,6 +559,8 @@ export interface AdminStrings {
     maxLiveTranscodes: string;
     ffmpegPath: string;
     ffprobePath: string;
+    optimizedDir: string;
+    optimizedDirHint: string;
     tmdbApiKey: string;
     configured: string;
     notConfigured: string;
@@ -631,6 +655,9 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       backgroundJobs: 'Background Jobs',
       noJobs: 'No background jobs recorded yet.',
       stopBtn: 'Stop',
+      jobRunningFor: 'running',
+      jobTook: 'took',
+      jobTimeLeft: '~{time} left',
       activeClients: 'Active Clients & Playback Sessions',
       noClients: 'No connected clients yet.',
       recentEvents: 'Recent Server Events',
@@ -694,6 +721,24 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       colActions: 'Actions',
       inspectFfprobe: 'Inspect FFprobe',
       optimizeCopy: 'Optimize Copy',
+      itemFilesTitle: 'Files',
+      selectAll: 'Select all',
+      clearSelection: 'Clear selection',
+      optimizeSelected: 'Optimize selected',
+      seasonLabel: 'Season',
+      otherFiles: 'Other files',
+      noFiles: 'No files are linked to this item.',
+      hasOptimizedCopy: 'has optimized copy',
+      loadingFiles: 'Loading files…',
+      noItemsFound: 'Nothing matches the filter.',
+      cleanupMissingBtn: 'Clean up missing',
+      cleanupTitle: 'Titles deleted from disk',
+      cleanupDesc: 'None of the files of these titles are on disk any more. Cleaning up removes them from the catalog together with their artwork, cached metadata, watch progress and optimized copies. This cannot be undone.',
+      cleanupNone: 'There are no titles with deleted files.',
+      cleanupConfirm: 'Remove permanently',
+      cleanupCopies: 'optimized copies',
+      cleanupDeletedFiles: 'deleted files',
+      cleanupDone: 'Removed titles: {items}, optimized copies: {copies} ({size}), images: {artwork}.',
     },
     optimization: {
       title: 'Pre-Optimization',
@@ -718,6 +763,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       maxLiveTranscodes: 'Max Live Transcodes',
       ffmpegPath: 'FFmpeg Binary Path',
       ffprobePath: 'FFprobe Binary Path',
+      optimizedDir: 'Optimized Copies Folder',
+      optimizedDirHint: 'Absolute path. Leave empty for the default folder inside the server data. Existing copies stay where they are.',
       tmdbApiKey: 'TMDB API Key',
       configured: 'Configured',
       notConfigured: 'Not configured',
@@ -810,6 +857,9 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       backgroundJobs: 'Фоновые задачи',
       noJobs: 'Фоновых задач пока нет.',
       stopBtn: 'Стоп',
+      jobRunningFor: 'идёт',
+      jobTook: 'заняло',
+      jobTimeLeft: 'осталось ~{time}',
       activeClients: 'Активные клиенты и сеансы воспроизведения',
       noClients: 'Подключённых клиентов пока нет.',
       recentEvents: 'Последние события сервера',
@@ -873,6 +923,24 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       colActions: 'Действия',
       inspectFfprobe: 'Инспект FFprobe',
       optimizeCopy: 'Оптимизировать копию',
+      itemFilesTitle: 'Файлы',
+      selectAll: 'Выбрать все',
+      clearSelection: 'Снять выделение',
+      optimizeSelected: 'Оптимизировать отмеченные',
+      seasonLabel: 'Сезон',
+      otherFiles: 'Прочие файлы',
+      noFiles: 'К этому элементу не привязано ни одного файла.',
+      hasOptimizedCopy: 'есть оптимизированная копия',
+      loadingFiles: 'Загрузка файлов…',
+      noItemsFound: 'По фильтру ничего не найдено.',
+      cleanupMissingBtn: 'Очистить отсутствующие',
+      cleanupTitle: 'Удалённые с диска',
+      cleanupDesc: 'Ни одного файла этих фильмов и сериалов на диске больше нет. Очистка удалит их из каталога вместе с картинками, сохранёнными метаданными, прогрессом просмотра и оптимизированными копиями. Отменить это нельзя.',
+      cleanupNone: 'Фильмов и сериалов с удалёнными файлами нет.',
+      cleanupConfirm: 'Удалить безвозвратно',
+      cleanupCopies: 'оптимизированных копий',
+      cleanupDeletedFiles: 'удалённых файлов',
+      cleanupDone: 'Удалено фильмов и сериалов: {items}, оптимизированных копий: {copies} ({size}), картинок: {artwork}.',
     },
     optimization: {
       title: 'Предоптимизация',
@@ -897,6 +965,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       maxLiveTranscodes: 'Макс. одновременных транскодов',
       ffmpegPath: 'Путь к FFmpeg',
       ffprobePath: 'Путь к FFprobe',
+      optimizedDir: 'Папка для оптимизированных копий',
+      optimizedDirHint: 'Абсолютный путь. Пусто — папка по умолчанию в данных сервера. Уже созданные копии остаются на месте.',
       tmdbApiKey: 'API-ключ TMDB',
       configured: 'Настроен',
       notConfigured: 'Не настроен',
@@ -989,6 +1059,9 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       backgroundJobs: 'Фонові завдання',
       noJobs: 'Фонових завдань поки немає.',
       stopBtn: 'Зупинити',
+      jobRunningFor: 'триває',
+      jobTook: 'тривало',
+      jobTimeLeft: 'залишилось ~{time}',
       activeClients: 'Активні клієнти та сеанси відтворення',
       noClients: 'Підключених клієнтів поки немає.',
       recentEvents: 'Останні події сервера',
@@ -1052,6 +1125,24 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       colActions: 'Дії',
       inspectFfprobe: 'Аналіз FFprobe',
       optimizeCopy: 'Оптимізувати копію',
+      itemFilesTitle: 'Файли',
+      selectAll: 'Вибрати всі',
+      clearSelection: 'Зняти виділення',
+      optimizeSelected: 'Оптимізувати позначені',
+      seasonLabel: 'Сезон',
+      otherFiles: 'Інші файли',
+      noFiles: 'До цього елемента не прив’язано жодного файлу.',
+      hasOptimizedCopy: 'є оптимізована копія',
+      loadingFiles: 'Завантаження файлів…',
+      noItemsFound: 'За фільтром нічого не знайдено.',
+      cleanupMissingBtn: 'Очистити відсутні',
+      cleanupTitle: 'Видалені з диска',
+      cleanupDesc: 'Жодного файлу цих фільмів і серіалів на диску більше немає. Очищення видалить їх із каталогу разом із зображеннями, збереженими метаданими, прогресом перегляду та оптимізованими копіями. Скасувати це неможливо.',
+      cleanupNone: 'Фільмів і серіалів із видаленими файлами немає.',
+      cleanupConfirm: 'Видалити назавжди',
+      cleanupCopies: 'оптимізованих копій',
+      cleanupDeletedFiles: 'видалених файлів',
+      cleanupDone: 'Видалено фільмів і серіалів: {items}, оптимізованих копій: {copies} ({size}), зображень: {artwork}.',
     },
     optimization: {
       title: 'Попередня оптимізація',
@@ -1076,6 +1167,8 @@ export const ADMIN_TRANSLATIONS: Record<AppLocale, AdminStrings> = {
       maxLiveTranscodes: 'Макс. одночасних транскодів',
       ffmpegPath: 'Шлях до FFmpeg',
       ffprobePath: 'Шлях до FFprobe',
+      optimizedDir: 'Тека для оптимізованих копій',
+      optimizedDirHint: 'Абсолютний шлях. Порожньо — тека за замовчуванням у даних сервера. Уже створені копії залишаються на місці.',
       tmdbApiKey: 'API-ключ TMDB',
       configured: 'Налаштовано',
       notConfigured: 'Не налаштовано',

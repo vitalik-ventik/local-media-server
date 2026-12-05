@@ -28,6 +28,7 @@ import { ArtworkResizer, snapArtworkWidth } from '../server/modules/artwork/artw
 import { ArtworkMaintenance, PREWARM_WIDTHS } from '../server/modules/artwork/artworkMaintenance.ts';
 import { LibraryEnricher } from '../server/modules/metadata/libraryEnricher.ts';
 import { createApiRouter } from '../server/routes/api.ts';
+import { MissingItemsCleanup } from '../server/modules/library/missingItemsCleanup.ts';
 import type { MediaStreamRecord, SubtitleSidecarRecord } from '../server/types.ts';
 
 describe('Filename and path parsing (LIB-005, LIB-006, NFR-003)', () => {
@@ -1091,6 +1092,105 @@ describe('library metadata refresh', () => {
       await enricher.refreshLibrary({ mode: 'MISSING' });
       expect(calls.downloads).toEqual(['/e1.jpg']);
       expect(fs.existsSync(path.join(tmpDir, 'stills', 'e1.jpg'))).toBe(true);
+    } finally {
+      dbManager.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('cleanup of titles deleted from disk', () => {
+  it('removes missing items with their copies, artwork and cache, and keeps everything else', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lms-missing-'));
+    const dbManager = new DatabaseManager(path.join(tmpDir, 'test.sqlite'), path.join(tmpDir, 'backups'));
+    try {
+      const db = dbManager.db;
+      const postersDir = path.join(tmpDir, 'artwork', 'posters');
+      const resizedDir = path.join(tmpDir, 'artwork', 'resized');
+      const metaDir = path.join(tmpDir, 'metadata');
+      const optDir = path.join(tmpDir, 'optimized');
+      for (const d of [postersDir, resizedDir, metaDir, optDir]) fs.mkdirSync(d, { recursive: true });
+      const now = new Date().toISOString();
+
+      // Fresh artwork: only the cleanup's own release may remove it before the grace period
+      const addPoster = (id: string) => {
+        const file = path.join(postersDir, `${id}.jpg`);
+        fs.writeFileSync(file, 'x');
+        db.prepare(
+          `INSERT INTO artwork_assets (id, asset_type, local_path, provider, provider_asset_path, created_at)
+           VALUES (?, 'POSTER', ?, 'TMDB', ?, ?)`,
+        ).run(id, file, `/${id}.jpg`, now);
+        return file;
+      };
+      const gonePoster = addPoster('gone-poster');
+      const keptPoster = addPoster('kept-poster');
+      const offlinePoster = addPoster('offline-poster');
+
+      const addItem = (id: string, tmdbId: number, poster: string) =>
+        db
+          .prepare(
+            `INSERT INTO media_items (id, type, title, original_title, overview, is_animation, genres_json, tmdb_id, match_status, manual_lock, poster_asset_id, created_at, updated_at)
+             VALUES (?, 'MOVIE', ?, ?, '', 0, '[]', ?, 'MATCHED', 0, ?, ?, ?)`,
+          )
+          .run(id, id, id, tmdbId, poster, now, now);
+      const addFile = (id: string, itemId: string, filePath: string, kind: string, availability: string, from: string | null = null) =>
+        db
+          .prepare(
+            `INSERT INTO media_files (id, media_item_id, file_path, normalized_path, file_name, file_size, modified_at, container, file_kind, availability, derived_from_media_file_id, last_seen_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 100, ?, 'mp4', ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(id, itemId, filePath, filePath.toLowerCase(), path.basename(filePath), now, kind, availability, from, now, now, now);
+
+      addItem('gone', 501, 'gone-poster');
+      addFile('gone-orig', 'gone', path.join(tmpDir, 'lib', 'gone.mkv'), 'ORIGINAL', 'MISSING');
+      const copy = path.join(optDir, 'gone.optimized.mp4');
+      fs.writeFileSync(copy, 'copy');
+      addFile('gone-copy', 'gone', copy, 'OPTIMIZED', 'AVAILABLE', 'gone-orig');
+      for (const lang of ['en', 'ru']) fs.writeFileSync(path.join(metaDir, `tmdb-movie-501-${lang}.json`), '{}');
+
+      addItem('kept', 502, 'kept-poster');
+      addFile('kept-orig', 'kept', path.join(tmpDir, 'lib', 'kept.mkv'), 'ORIGINAL', 'AVAILABLE');
+      fs.writeFileSync(path.join(metaDir, 'tmdb-movie-502-en.json'), '{}');
+
+      // A library folder that is offline right now is not a deletion
+      addItem('offline', 503, 'offline-poster');
+      addFile('offline-orig', 'offline', path.join(tmpDir, 'usb', 'offline.mkv'), 'ORIGINAL', 'UNAVAILABLE');
+
+      const maintenance = new ArtworkMaintenance(db, new ArtworkResizer(() => 'ffmpeg', resizedDir), [postersDir], resizedDir);
+      const cleanup = new MissingItemsCleanup(db, metaDir, maintenance);
+
+      expect(cleanup.listMissingItems()).toEqual([
+        {
+          id: 'gone',
+          type: 'MOVIE',
+          title: 'gone',
+          year: null,
+          missingFileCount: 1,
+          optimizedCopyCount: 1,
+          optimizedCopyBytes: 100,
+        },
+      ]);
+
+      const result = cleanup.purge();
+      expect(result).toEqual({
+        removedItems: 1,
+        removedOptimizedCopies: 1,
+        freedOptimizedBytes: 100,
+        removedArtwork: 1,
+        removedMetadataCacheFiles: 2,
+        errors: [],
+      });
+      expect(fs.existsSync(copy)).toBe(false);
+      expect(fs.existsSync(gonePoster)).toBe(false);
+      expect(fs.existsSync(keptPoster)).toBe(true);
+      expect(fs.existsSync(offlinePoster)).toBe(true);
+      expect(fs.readdirSync(metaDir)).toEqual(['tmdb-movie-502-en.json']);
+      const items = (db.prepare('SELECT id FROM media_items ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
+      expect(items).toEqual(['kept', 'offline']);
+      const files = (db.prepare('SELECT id FROM media_files ORDER BY id').all() as Array<{ id: string }>).map((r) => r.id);
+      expect(files).toEqual(['kept-orig', 'offline-orig']);
+
+      expect(cleanup.listMissingItems()).toEqual([]);
     } finally {
       dbManager.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

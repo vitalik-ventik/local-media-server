@@ -825,7 +825,34 @@ export class JobManager {
         args.push('-c:s', 'mov_text');
       }
 
-      args.push('-movflags', '+faststart', outPath);
+      // Machine-readable progress on stdout (out_time_us=..., speed=...) instead of the human status line
+      args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outPath);
+
+      // FFmpeg's share of the job runs from 10% to 85%; probing and registering the copy take the rest
+      const durationSec = Number(source.duration_seconds) || 0;
+      let lastReportAt = 0;
+      let lastReported = 0.1;
+      let speed: string | null = null;
+      const reportEncodeProgress = (outTimeSec: number) => {
+        if (durationSec <= 0) return;
+        const fraction = Math.min(1, Math.max(0, outTimeSec / durationSec));
+        const progress = 0.1 + fraction * 0.75;
+        const now = Date.now();
+        if (now - lastReportAt < 2000 && progress - lastReported < 0.01) return;
+        lastReportAt = now;
+        lastReported = progress;
+        const speedNum = speed ? Number.parseFloat(speed) : NaN;
+        const hasSpeed = Number.isFinite(speedNum) && speedNum > 0;
+        // Time left of the encode at the current speed; the admin counts it down from etaAt between updates
+        const etaSeconds = hasSpeed ? Math.max(0, Math.round((durationSec - outTimeSec) / speedNum)) : null;
+        const speedText = hasSpeed ? `, ${speedNum.toFixed(2)}x` : '';
+        this.updateProgress(jobId, progress, `Optimizing ${source.file_name} (${Math.round(fraction * 100)}%${speedText})`, {
+          sourceMediaFileId,
+          targetPath: outPath,
+          etaSeconds,
+          etaAt: new Date(now).toISOString(),
+        });
+      };
 
       this.updateProgress(jobId, 0.1, `Optimizing ${source.file_name}`, {
         sourceMediaFileId,
@@ -833,7 +860,26 @@ export class JobManager {
       });
 
       await new Promise<void>((resolve, reject) => {
-        const proc = spawn(cfg.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        const proc = spawn(cfg.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let progressBuf = '';
+        proc.stdout?.on('data', (d: Buffer) => {
+          progressBuf += d.toString('utf-8');
+          const lines = progressBuf.split(/\r?\n/);
+          progressBuf = lines.pop() ?? '';
+          for (const line of lines) {
+            const eq = line.indexOf('=');
+            if (eq < 0) continue;
+            const key = line.slice(0, eq).trim();
+            const value = line.slice(eq + 1).trim();
+            if (key === 'speed') {
+              speed = value;
+            } else if (key === 'out_time_us' || key === 'out_time_ms') {
+              // Despite its name, out_time_ms is in microseconds as well
+              const us = Number(value);
+              if (Number.isFinite(us) && us > 0) reportEncodeProgress(us / 1_000_000);
+            }
+          }
+        });
         let stderr = '';
         proc.stderr?.on('data', (d: Buffer) => {
           stderr = (stderr + d.toString('utf-8')).slice(-4000);

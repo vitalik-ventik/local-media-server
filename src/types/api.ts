@@ -69,8 +69,24 @@ export interface MediaFileDto {
   analysis_error: string | null;
   media_title?: string;
   media_type?: 'MOVIE' | 'SERIES';
+  /** Filled by /admin/media-items/:id/files */
+  season_number?: number | null;
+  episode_number?: number | null;
+  episode_title?: string | null;
+  has_optimized_copy?: boolean;
   streams: MediaStreamDto[];
   sidecars: SubtitleSidecarDto[];
+}
+
+/** A catalog item none of whose original files is left on disk (GET /admin/cleanup/missing-items). */
+export interface MissingItemDto {
+  id: string;
+  type: 'MOVIE' | 'SERIES';
+  title: string;
+  year: number | null;
+  missingFileCount: number;
+  optimizedCopyCount: number;
+  optimizedCopyBytes: number;
 }
 
 export interface MediaItemDto {

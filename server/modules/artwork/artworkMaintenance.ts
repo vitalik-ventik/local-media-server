@@ -168,7 +168,11 @@ export class ArtworkMaintenance {
     }
   }
 
-  cleanup(now: number = Date.now()): ArtworkCleanupResult {
+  /**
+   * @param releasedAssetIds artwork that just lost its owner (a removed catalog item): removed right away
+   *   when nothing else refers to it, without the grace period that protects artwork of a running scan.
+   */
+  cleanup(now: number = Date.now(), releasedAssetIds: ReadonlySet<string> = new Set()): ArtworkCleanupResult {
     const result: ArtworkCleanupResult = { removedAssets: 0, removedOrphanFiles: 0, removedResizedCopies: 0 };
     const referenced = this.referencedAssetIds();
 
@@ -182,7 +186,7 @@ export class ArtworkMaintenance {
     for (const asset of assets) {
       const created = Date.parse(asset.created_at);
       const oldEnough = Number.isFinite(created) && now - created > UNUSED_GRACE_MS;
-      if (!referenced.has(asset.id) && oldEnough) {
+      if (!referenced.has(asset.id) && (oldEnough || releasedAssetIds.has(asset.id))) {
         deleteAsset.run(asset.id);
         if (this.isInside(asset.local_path, this.originalDirs)) fs.rmSync(asset.local_path, { force: true });
         result.removedAssets++;

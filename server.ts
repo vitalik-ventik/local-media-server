@@ -34,6 +34,7 @@ async function bootstrap() {
   const ffmpegManager = new FfmpegManager(
     () => configManager.getConfig(),
     paths.transcodeSessionsDir,
+    path.join(paths.cacheDir, 'subtitles'),
   );
   ffmpegManager.startReaper(dbManager.db);
 
@@ -83,6 +84,7 @@ async function bootstrap() {
       tmdbProvider,
       artworkResizer,
       libraryEnricher,
+      artworkMaintenance,
     }),
   );
 

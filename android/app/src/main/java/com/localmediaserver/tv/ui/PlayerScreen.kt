@@ -61,7 +61,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -170,7 +173,14 @@ fun PlayerScreen(
     }
 
     val exoPlayer = remember {
-        ExoPlayer.Builder(context).build()
+        // Embedded subtitles are cut out of the source file on first request, which can take longer than
+        // the default 8 s read timeout
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(60_000)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory)))
+            .build()
     }
     val mediaSession = remember(exoPlayer) {
         MediaSession.Builder(context, exoPlayer)
@@ -379,6 +389,11 @@ fun PlayerScreen(
         ) {
             // Bitmap subtitle is burned into the HLS video stream by FFmpeg
             emptyList()
+        } else if (s.protocol == "HLS") {
+            // Choosing another subtitle over HLS starts a new session, so only the selected track is needed.
+            // Attaching every track made the server read the whole source file once per track next to the
+            // live transcode, and those requests timed out.
+            (sidecarConfigs + embeddedTextConfigs).filter { it.id == s.selectedSubtitleRef }
         } else {
             sidecarConfigs + embeddedTextConfigs
         }

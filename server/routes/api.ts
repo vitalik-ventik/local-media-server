@@ -25,6 +25,8 @@ import { runFfprobe } from '../modules/media_analysis/ffprobe.ts';
 import { createSampleLibraryAndScan } from '../modules/sample/sampleGenerator.ts';
 import { ArtworkResizer, snapArtworkWidth } from '../modules/artwork/artworkResizer.ts';
 import { LibraryEnricher, type MetadataRefreshMode } from '../modules/metadata/libraryEnricher.ts';
+import type { ArtworkMaintenance } from '../modules/artwork/artworkMaintenance.ts';
+import { MissingItemsCleanup } from '../modules/library/missingItemsCleanup.ts';
 
 export interface ApiDependencies {
   configManager: ConfigManager;
@@ -36,6 +38,8 @@ export interface ApiDependencies {
   artworkResizer?: ArtworkResizer;
   /** Shared with the metadata refresh job; one is made here when not given (tests). */
   libraryEnricher?: LibraryEnricher;
+  /** Removes artwork of catalog items cleaned up by the admin; without it that artwork waits for the daily cleanup. */
+  artworkMaintenance?: ArtworkMaintenance;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -86,6 +90,12 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     );
   const libraryEnricher =
     deps.libraryEnricher ?? new LibraryEnricher(db, tmdbProvider, () => configManager.getConfig().uiLanguage);
+
+  const missingItemsCleanup = new MissingItemsCleanup(
+    db,
+    configManager.getPaths().metadataCacheDir,
+    deps.artworkMaintenance ?? null,
+  );
 
   // Optional Admin PIN guard when configured
   const requireAdmin = (req: Request, _res: Response, next: NextFunction) => {
@@ -599,12 +609,35 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     };
   };
 
+  /**
+   * SQL condition (on media_items aliased `mi`) that keeps only items with at least one file still on disk.
+   * Items whose files were all deleted stay in the database with their metadata and watch history, and come
+   * back as soon as a scan finds the files again. A temporarily unreachable library root (UNAVAILABLE) does
+   * not hide anything. `?includeMissing=1` (admin) lists everything.
+   */
+  const presentItemsFilter = (req: Request): string =>
+    req.query.includeMissing === '1' || req.query.includeMissing === 'true'
+      ? '1 = 1'
+      : `EXISTS (SELECT 1 FROM media_files pf WHERE pf.media_item_id = mi.id AND pf.availability <> 'MISSING')`;
+
+  /** Same rule for episodes (aliased `e`): an episode whose files were all deleted is not listed. */
+  const PRESENT_EPISODE_SQL = `EXISTS (SELECT 1 FROM media_files pf WHERE pf.episode_id = e.id AND pf.availability <> 'MISSING')`;
+  /** Seasons (aliased `s`) with at least one listed episode. */
+  const PRESENT_SEASON_SQL = `EXISTS (SELECT 1 FROM episodes e WHERE e.season_id = s.id AND ${PRESENT_EPISODE_SQL})`;
+  const listPresentSeasons = (seriesId: string): any[] =>
+    db
+      .prepare(`SELECT s.* FROM seasons s WHERE s.series_id = ? AND ${PRESENT_SEASON_SQL} ORDER BY s.season_number ASC`)
+      .all(seriesId) as any[];
+
   router.get('/catalog/movies', (req, res) => {
     const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'MOVIE' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
+      .prepare(
+        `SELECT mi.* FROM media_items mi WHERE mi.type = 'MOVIE' AND ${presentItemsFilter(req)}
+         ORDER BY mi.title ASC, mi.id ASC LIMIT ? OFFSET ?`,
+      )
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -614,7 +647,10 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const limit = Math.min(100, Number(req.query.limit) || 50);
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE type = 'SERIES' ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
+      .prepare(
+        `SELECT mi.* FROM media_items mi WHERE mi.type = 'SERIES' AND ${presentItemsFilter(req)}
+         ORDER BY mi.title ASC, mi.id ASC LIMIT ? OFFSET ?`,
+      )
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -624,7 +660,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const lang = getRequestLang(req);
     const limit = Math.min(100, Number(req.query.limit) || 30);
     const rows = db
-      .prepare(`SELECT * FROM media_items ORDER BY created_at DESC LIMIT ?`)
+      .prepare(`SELECT mi.* FROM media_items mi WHERE ${presentItemsFilter(req)} ORDER BY mi.created_at DESC LIMIT ?`)
       .all(limit) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -635,7 +671,10 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     // APP-003: Cartoons aggregates animation content across libraries
     const rows = db
-      .prepare(`SELECT * FROM media_items WHERE is_animation = 1 ORDER BY title ASC, id ASC LIMIT ? OFFSET ?`)
+      .prepare(
+        `SELECT mi.* FROM media_items mi WHERE mi.is_animation = 1 AND ${presentItemsFilter(req)}
+         ORDER BY mi.title ASC, mi.id ASC LIMIT ? OFFSET ?`,
+      )
       .all(limit, offset) as any[];
     res.json({ items: rows.map((r) => enrichItemRow(r, lang, undefined, getRequestClientId(req))) });
   });
@@ -653,8 +692,9 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         `SELECT DISTINCT mi.*
          FROM media_items mi
          LEFT JOIN media_item_localizations mil ON mil.media_item_id = mi.id
-         WHERE mi.title LIKE ? OR mi.original_title LIKE ? OR mi.overview LIKE ?
-            OR mil.title LIKE ? OR mil.overview LIKE ?
+         WHERE (mi.title LIKE ? OR mi.original_title LIKE ? OR mi.overview LIKE ?
+            OR mil.title LIKE ? OR mil.overview LIKE ?)
+           AND ${presentItemsFilter(req)}
          ORDER BY mi.title ASC LIMIT 50`,
       )
       .all(pattern, pattern, pattern, pattern, pattern) as any[];
@@ -688,9 +728,7 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
       const files = db
         .prepare('SELECT * FROM media_files WHERE media_item_id = ? ORDER BY file_kind ASC, created_at ASC')
         .all(item.id) as any[];
-      const seasons = db
-        .prepare('SELECT * FROM seasons WHERE series_id = ? ORDER BY season_number ASC')
-        .all(item.id) as any[];
+      const seasons = listPresentSeasons(item.id);
 
       res.json({
         item: enrichItemRow(item, lang, loc || null, getRequestClientId(req)),
@@ -702,17 +740,14 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   );
 
   router.get('/series/:seriesId/seasons', (req, res) => {
-    const seasons = db
-      .prepare('SELECT * FROM seasons WHERE series_id = ? ORDER BY season_number ASC')
-      .all(paramStr(req.params.seriesId)) as any[];
-    res.json({ seasons });
+    res.json({ seasons: listPresentSeasons(paramStr(req.params.seriesId)) });
   });
 
   router.get('/seasons/:seasonId/episodes', (req, res) => {
     const clientId = req.query.clientId ? String(req.query.clientId) : null;
     const lang = getRequestLang(req);
     const episodes = db
-      .prepare('SELECT * FROM episodes WHERE season_id = ? ORDER BY episode_number ASC')
+      .prepare(`SELECT e.* FROM episodes e WHERE e.season_id = ? AND ${PRESENT_EPISODE_SQL} ORDER BY e.episode_number ASC`)
       .all(paramStr(req.params.seasonId)) as any[];
 
     const enriched = episodes.map((ep) => {
@@ -1096,6 +1131,20 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
     res.json({ sessions: rows });
   });
 
+  // Starts extracting the session's selected embedded text subtitle right away, so it is cached by the time
+  // the player asks for it instead of the player waiting on a full read of the source file.
+  const warmEmbeddedSubtitle = (file: any, streams: any[], subRef: string | null | undefined) => {
+    if (!subRef?.startsWith('stream:')) return;
+    const idx = Number(subRef.slice('stream:'.length));
+    const textIndexes = streams
+      .filter((s) => s.stream_type === 'SUBTITLE' && !s.is_bitmap_subtitle)
+      .map((s) => Number(s.stream_index));
+    if (!textIndexes.includes(idx)) return;
+    ffmpegManager.extractEmbeddedSubtitleAsVtt(file.file_path, idx, textIndexes).catch(() => {
+      // logged by the manager; the subtitle request will retry
+    });
+  };
+
   router.post(
     '/playback/sessions',
     asyncHandler(async (req, res) => {
@@ -1174,6 +1223,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
           burnSubIdx = subStreamIdx;
         }
       }
+
+      warmEmbeddedSubtitle(file, streams, resolvedSubRef);
 
       const sessionId = uuidv4();
       const now = new Date().toISOString();
@@ -1307,6 +1358,8 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
           burnSubIdx = subStreamIdx;
         }
       }
+
+      warmEmbeddedSubtitle(file, streams, subRef);
 
       const newSessionId = uuidv4();
       const now = new Date().toISOString();
@@ -1558,7 +1611,14 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
         if (streamRow.is_bitmap_subtitle) {
           throw new AppError('VALIDATION_ERROR', 'Bitmap subtitles cannot be delivered as WebVTT.', 400);
         }
-        const vtt = await ffmpegManager.extractEmbeddedSubtitleAsVtt(file.file_path, streamIdx);
+        const textStreamIndexes = (
+          db
+            .prepare(
+              'SELECT stream_index FROM media_streams WHERE media_file_id = ? AND stream_type = ? AND is_bitmap_subtitle = 0',
+            )
+            .all(file.id, 'SUBTITLE') as any[]
+        ).map((r) => Number(r.stream_index));
+        const vtt = await ffmpegManager.extractEmbeddedSubtitleAsVtt(file.file_path, streamIdx, textStreamIndexes);
         res.send(offsetMs > 0 ? ffmpegManager.shiftWebVttTimestamps(vtt, offsetMs) : vtt);
         return;
       }
@@ -1578,11 +1638,11 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   const resolveSeriesResumeTarget = (seriesId: string, clientId: string | null) => {
     const allEpisodes = db
       .prepare(
-        `SELECT ep.*, s.season_number
-         FROM episodes ep
-         JOIN seasons s ON s.id = ep.season_id
-         WHERE ep.series_id = ?
-         ORDER BY s.season_number ASC, ep.episode_number ASC`,
+        `SELECT e.*, s.season_number
+         FROM episodes e
+         JOIN seasons s ON s.id = e.season_id
+         WHERE e.series_id = ? AND ${PRESENT_EPISODE_SQL}
+         ORDER BY s.season_number ASC, e.episode_number ASC`,
       )
       .all(seriesId) as any[];
 
@@ -1882,11 +1942,67 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
   });
 
   // ==================== Optimization Management ====================
+  /** Queues one file ({ mediaFileId }) or several ({ mediaFileIds: [...] }), one job per file. */
   router.post('/admin/optimize', requireAdmin, (req, res) => {
-    const { mediaFileId } = req.body || {};
+    const { mediaFileId, mediaFileIds } = req.body || {};
+    if (Array.isArray(mediaFileIds)) {
+      const ids = [...new Set(mediaFileIds.filter((id: unknown) => typeof id === 'string' && id))] as string[];
+      if (ids.length === 0) throw new AppError('VALIDATION_ERROR', 'mediaFileIds must contain at least one id.');
+      const queued: Array<{ mediaFileId: string; jobId: string }> = [];
+      const failed: Array<{ mediaFileId: string; error: string }> = [];
+      for (const id of ids) {
+        try {
+          queued.push({ mediaFileId: id, jobId: jobManager.startOptimizationJob(id) });
+        } catch (err) {
+          failed.push({ mediaFileId: id, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      res.status(202).json({ queued, failed });
+      return;
+    }
     if (!mediaFileId) throw new AppError('VALIDATION_ERROR', 'mediaFileId is required.');
     const jobId = jobManager.startOptimizationJob(mediaFileId);
     res.status(202).json({ jobId, status: 'QUEUED' });
+  });
+
+  // ==================== Missing items cleanup ====================
+  /** Catalog items whose files were all deleted from disk, with the optimized copies a cleanup would remove. */
+  router.get('/admin/cleanup/missing-items', requireAdmin, (_req, res) => {
+    res.json({ items: missingItemsCleanup.listMissingItems() });
+  });
+
+  /** Removes those items and everything kept for them; { mediaItemIds } limits it to some of them. */
+  router.post('/admin/cleanup/missing-items', requireAdmin, (req, res) => {
+    const ids = req.body?.mediaItemIds;
+    if (ids !== undefined && !(Array.isArray(ids) && ids.every((id: unknown) => typeof id === 'string'))) {
+      throw new AppError('VALIDATION_ERROR', 'mediaItemIds must be an array of ids.');
+    }
+    res.json(missingItemsCleanup.purge(ids));
+  });
+
+  /**
+   * All files of a catalog item for the admin, with the season and episode each belongs to (series) and
+   * whether an optimized copy of it already exists. Deleted files are included: the admin sees everything.
+   */
+  router.get('/admin/media-items/:mediaItemId/files', requireAdmin, (req, res) => {
+    const itemId = paramStr(req.params.mediaItemId);
+    const item = db.prepare('SELECT id FROM media_items WHERE id = ?').get(itemId);
+    if (!item) throw new AppError('NOT_FOUND', 'Media item not found.', 404);
+    const rows = db
+      .prepare(
+        `SELECT mf.*, s.season_number, e.episode_number, e.title AS episode_title,
+                EXISTS (SELECT 1 FROM media_files o
+                        WHERE o.derived_from_media_file_id = mf.id AND o.file_kind = 'OPTIMIZED') AS has_optimized_copy
+         FROM media_files mf
+         LEFT JOIN episodes e ON e.id = mf.episode_id
+         LEFT JOIN seasons s ON s.id = e.season_id
+         WHERE mf.media_item_id = ?
+         ORDER BY s.season_number IS NULL, s.season_number, e.episode_number, mf.file_kind, mf.file_name`,
+      )
+      .all(itemId) as any[];
+    res.json({
+      files: rows.map((r) => ({ ...attachFileDetails(r), has_optimized_copy: r.has_optimized_copy === 1 })),
+    });
   });
 
   router.delete('/admin/optimized-files/:mediaFileId', requireAdmin, (req, res) => {
@@ -1923,6 +2039,22 @@ export function createApiRouter(deps: ApiDependencies): express.Router {
 
   router.put('/admin/settings', requireAdmin, (req, res) => {
     const patch = req.body || {};
+    // Copies written inside a library folder would be picked up by the next scan as new originals
+    const requestedOptimizedDir = typeof patch.optimizedDir === 'string' ? patch.optimizedDir.trim() : '';
+    if (requestedOptimizedDir) {
+      const target = normalizePathForCompare(path.resolve(requestedOptimizedDir));
+      const roots = db.prepare('SELECT path FROM library_roots').all() as Array<{ path: string }>;
+      const clash = roots.find((r) => {
+        const root = normalizePathForCompare(path.resolve(r.path));
+        return target === root || target.startsWith(`${root}/`);
+      });
+      if (clash) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          `The optimized copies folder cannot be inside the library folder ${clash.path}.`,
+        );
+      }
+    }
     try {
       const updated = configManager.updateConfig(patch);
       logger.configure(configManager.getPaths().logsDir, updated.logLevel);

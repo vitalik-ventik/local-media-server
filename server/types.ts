@@ -51,6 +51,8 @@ export interface ServerConfig {
   host: string;
   port: number;
   dataDir: string;
+  /** Where optimized copies are written; empty means `<dataDir>/optimized`. */
+  optimizedDir: string;
   ffmpegPath: string;
   ffprobePath: string;
   tmdbApiKey: string;

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
@@ -24,12 +25,17 @@ export interface ActiveTranscodeProcess {
 export class FfmpegManager {
   private readonly activeProcesses = new Map<string, ActiveTranscodeProcess>();
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
+  // One running extraction per source file: every subtitle request for that file waits on it
+  private readonly subtitleExtractions = new Map<string, Promise<string>>();
+  private readonly subtitleCacheDir: string;
 
   constructor(
     private readonly getConfig: () => ServerConfig,
     private readonly transcodeSessionsDir: string,
+    subtitleCacheDir?: string,
   ) {
     fs.mkdirSync(this.transcodeSessionsDir, { recursive: true });
+    this.subtitleCacheDir = subtitleCacheDir ?? path.join(path.dirname(this.transcodeSessionsDir), 'subtitle-cache');
   }
 
   public startReaper(db: DatabaseSync): void {
@@ -361,28 +367,90 @@ export class FfmpegManager {
     }
   }
 
+  /**
+   * Returns an embedded text subtitle stream as WebVTT.
+   *
+   * Pulling a subtitle stream out of a container means reading the whole file, and players request every
+   * text track at once, so all text streams of the file are extracted in a single FFmpeg pass and kept in a
+   * disk cache keyed by the file's path, size and modification time. Running one FFmpeg per track made a
+   * dozen processes read the same multi-GB file in parallel; next to a live transcode they hit the timeout
+   * and every subtitle request failed.
+   */
   public async extractEmbeddedSubtitleAsVtt(
     mediaFilePath: string,
     streamIndex: number,
+    allTextStreamIndexes: number[] = [streamIndex],
+  ): Promise<string> {
+    const stat = fs.statSync(mediaFilePath);
+    const key = crypto
+      .createHash('sha1')
+      .update(`${path.resolve(mediaFilePath)}|${stat.size}|${Math.floor(stat.mtimeMs)}`)
+      .digest('hex');
+    const dir = path.join(this.subtitleCacheDir, key);
+    const cached = path.join(dir, `${streamIndex}.vtt`);
+    if (fs.existsSync(cached)) {
+      return fs.readFileSync(cached, 'utf-8');
+    }
+
+    let pending = this.subtitleExtractions.get(key);
+    if (!pending) {
+      const indexes = [...new Set([...allTextStreamIndexes, streamIndex])].sort((a, b) => a - b);
+      pending = this.extractSubtitleStreamsToDir(mediaFilePath, indexes, dir).finally(() => {
+        this.subtitleExtractions.delete(key);
+      });
+      this.subtitleExtractions.set(key, pending);
+    }
+    await pending;
+
+    if (fs.existsSync(cached)) {
+      return fs.readFileSync(cached, 'utf-8');
+    }
+    // The stream was not part of the batch that was already running: extract it on its own
+    await this.extractSubtitleStreamsToDir(mediaFilePath, [streamIndex], dir);
+    return fs.readFileSync(cached, 'utf-8');
+  }
+
+  private async extractSubtitleStreamsToDir(
+    mediaFilePath: string,
+    streamIndexes: number[],
+    dir: string,
   ): Promise<string> {
     const cfg = this.getConfig();
-    const args = [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-i',
-      mediaFilePath,
-      '-map',
-      `0:${streamIndex}`,
-      '-f',
-      'webvtt',
-      'pipe:1',
-    ];
-    const { stdout } = await execFileAsync(cfg.ffmpegPath, args, {
-      timeout: 20_000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    return stdout;
+    const tmpDir = `${dir}.tmp-${process.pid}-${Date.now()}`;
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', mediaFilePath];
+    for (const idx of streamIndexes) {
+      args.push('-map', `0:${idx}`, '-f', 'webvtt', path.join(tmpDir, `${idx}.vtt`));
+    }
+    const startedAt = Date.now();
+    try {
+      await execFileAsync(cfg.ffmpegPath, args, {
+        timeout: 300_000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      });
+      fs.mkdirSync(dir, { recursive: true });
+      for (const file of fs.readdirSync(tmpDir)) {
+        fs.renameSync(path.join(tmpDir, file), path.join(dir, file));
+      }
+      logger.info('transcoding', 'SUBTITLES_EXTRACTED', 'Extracted embedded subtitle streams', null, {
+        file: mediaFilePath,
+        streams: streamIndexes,
+        durationMs: Date.now() - startedAt,
+      });
+      return dir;
+    } catch (err: any) {
+      logger.error('transcoding', 'SUBTITLE_EXTRACT_FAILED', 'Failed to extract embedded subtitle streams', null, {
+        file: mediaFilePath,
+        streams: streamIndexes,
+        killed: Boolean(err?.killed),
+        signal: err?.signal ?? null,
+        stderr: String(err?.stderr || '').slice(-2000),
+      });
+      throw err;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   public async extractSidecarSubtitleAsVtt(subtitleFilePath: string): Promise<string> {

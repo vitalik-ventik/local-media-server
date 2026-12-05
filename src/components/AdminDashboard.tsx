@@ -24,6 +24,7 @@ import {
   type LibraryDto,
   type MediaFileDto,
   type MediaItemDto,
+  type MissingItemDto,
 } from '../types/api.ts';
 import {
   ADMIN_TRANSLATIONS,
@@ -94,6 +95,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newRootDepth, setNewRootDepth] = useState(6);
   const [newRootExcludes, setNewRootExcludes] = useState('');
   const [mediaSearch, setMediaSearch] = useState('');
+  // Catalog item dialog in Media & Metadata: its files and the ones ticked for optimization
+  const [openItem, setOpenItem] = useState<MediaItemDto | null>(null);
+  const [itemFiles, setItemFiles] = useState<MediaFileDto[] | null>(null);
+  const [checkedFileIds, setCheckedFileIds] = useState<Set<string>>(new Set());
+  // Cleanup of titles deleted from disk: the list shown for confirmation, null when the dialog is closed
+  const [cleanupItems, setCleanupItems] = useState<MissingItemDto[] | null>(null);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
   const [tmdbKeyDraft, setTmdbKeyDraft] = useState('');
   const [adminPinDraft, setAdminPinDraft] = useState('');
 
@@ -107,9 +115,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           apiFetch<{ clients: ClientDeviceDto[] }>('/api/v1/clients'),
           apiFetch<{ sessions: any[] }>('/api/v1/admin/playback/sessions'),
           apiFetch<{ recentLogs: any[] }>('/api/v1/admin/diagnostics'),
-          apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/movies'),
-          apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/series'),
-          apiFetch<{ files: MediaFileDto[] }>(`/api/v1/admin/media-files?q=${encodeURIComponent(mediaSearch)}`),
+          // The admin also sees titles whose files were deleted from disk
+          apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/movies?includeMissing=1&limit=100'),
+          apiFetch<{ items: MediaItemDto[] }>('/api/v1/catalog/series?includeMissing=1&limit=100'),
+          apiFetch<{ files: MediaFileDto[] }>('/api/v1/admin/media-files'),
         ]);
       setServerInfo(infoRes);
       setLibraries(libsRes.libraries);
@@ -140,6 +149,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const timer = setInterval(loadAll, 4000);
     return () => clearInterval(timer);
   }, []);
+
+  // Ticks once a second while a job runs, so its elapsed time counts up between polls
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasRunningJob = jobs.some((j) => j.status === 'RUNNING' || j.status === 'CANCELLING');
+  useEffect(() => {
+    if (!hasRunningJob) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasRunningJob]);
 
   const flashStatus = (msg: string) => {
     setErrorBanner(null);
@@ -273,17 +292,132 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleOptimizeFile = async (fileId: string) => {
+  const openCleanupDialog = async () => {
     try {
-      await apiFetch('/api/v1/admin/optimize', {
+      const res = await apiFetch<{ items: MissingItemDto[] }>('/api/v1/admin/cleanup/missing-items');
+      setCleanupItems(res.items);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to list missing titles.');
+    }
+  };
+
+  const handleCleanupConfirm = async () => {
+    if (!cleanupItems || cleanupItems.length === 0) return;
+    setCleanupBusy(true);
+    try {
+      // Only what the dialog showed is removed, even if a scan marked more titles missing meanwhile
+      const res = await apiFetch<{
+        removedItems: number;
+        removedOptimizedCopies: number;
+        freedOptimizedBytes: number;
+        removedArtwork: number;
+        errors: string[];
+      }>('/api/v1/admin/cleanup/missing-items', {
         method: 'POST',
-        body: JSON.stringify({ mediaFileId: fileId }),
+        body: JSON.stringify({ mediaItemIds: cleanupItems.map((i) => i.id) }),
       });
-      flashStatus(t.messages.optimizeQueued);
+      setCleanupItems(null);
+      const summary = t.media.cleanupDone
+        .replace('{items}', String(res.removedItems))
+        .replace('{copies}', String(res.removedOptimizedCopies))
+        .replace('{size}', formatBytes(res.freedOptimizedBytes))
+        .replace('{artwork}', String(res.removedArtwork));
+      if (res.errors.length > 0) setErrorBanner(`${summary} ${res.errors.join('; ')}`);
+      else flashStatus(summary);
       await loadAll();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Cleanup failed.');
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
+  const loadItemFiles = async (itemId: string) => {
+    try {
+      const res = await apiFetch<{ files: MediaFileDto[] }>(`/api/v1/admin/media-items/${itemId}/files`);
+      setItemFiles(res.files);
+    } catch (err) {
+      setItemFiles([]);
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load files.');
+    }
+  };
+
+  const openItemDialog = (item: MediaItemDto) => {
+    setOpenItem(item);
+    setItemFiles(null);
+    setCheckedFileIds(new Set());
+    loadItemFiles(item.id);
+  };
+
+  const closeItemDialog = () => {
+    setOpenItem(null);
+    setItemFiles(null);
+    setCheckedFileIds(new Set());
+  };
+
+  /** Only originals that are on disk can be optimized */
+  const isOptimizable = (f: MediaFileDto) => f.file_kind === 'ORIGINAL' && f.availability === 'AVAILABLE';
+
+  const toggleChecked = (ids: string[], checked: boolean) => {
+    setCheckedFileIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const handleOptimizeChecked = async () => {
+    if (!openItem || checkedFileIds.size === 0) return;
+    try {
+      const res = await apiFetch<{ queued: unknown[]; failed: Array<{ error: string }> }>('/api/v1/admin/optimize', {
+        method: 'POST',
+        body: JSON.stringify({ mediaFileIds: [...checkedFileIds] }),
+      });
+      if (res.failed.length > 0) {
+        setErrorBanner(res.failed.map((f) => f.error).join('; '));
+      } else {
+        flashStatus(`${t.messages.optimizeQueued} (${res.queued.length})`);
+      }
+      setCheckedFileIds(new Set());
+      await loadAll();
+      await loadItemFiles(openItem.id);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to queue optimization.');
     }
+  };
+
+  /**
+   * Series files are grouped by season (files without an episode by folder); a movie's files are one
+   * group without a heading.
+   */
+  const groupItemFiles = (item: MediaItemDto, files: MediaFileDto[]) => {
+    const dirOf = (p: string) => p.replace(/[\\/][^\\/]*$/, '');
+    if (item.type !== 'SERIES') {
+      return [{ key: 'all', label: null as string | null, folders: [] as string[], files }];
+    }
+    const groups = new Map<string, { key: string; label: string | null; folders: string[]; files: MediaFileDto[] }>();
+    for (const f of files) {
+      const hasSeason = f.season_number !== null && f.season_number !== undefined;
+      const key = hasSeason ? `season:${f.season_number}` : `dir:${dirOf(f.file_path)}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          key,
+          label: hasSeason ? `${t.media.seasonLabel} ${f.season_number}` : dirOf(f.file_path).split(/[\\/]/).pop() || t.media.otherFiles,
+          folders: [],
+          files: [],
+        };
+        groups.set(key, g);
+      }
+      g.files.push(f);
+      // The folder line shows where the season's originals live, not the optimized copies folder
+      const dir = dirOf(f.file_path);
+      if (f.file_kind === 'ORIGINAL' && !g.folders.includes(dir)) g.folders.push(dir);
+    }
+    return [...groups.values()];
   };
 
   const handleDeleteOptimized = async (fileId: string) => {
@@ -412,6 +546,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
   };
+
+  const formatDuration = (ms: number) => {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+    if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+    return `${s}s`;
+  };
+
+  /** "running 5m 12s" for a job in progress, "took 5m 12s" for a finished one; null when it never started. */
+  const jobDurationLabel = (job: BackgroundJobDto): string | null => {
+    if (!job.started_at) return null;
+    const started = Date.parse(job.started_at);
+    if (!Number.isFinite(started)) return null;
+    if (job.finished_at) {
+      const finished = Date.parse(job.finished_at);
+      return Number.isFinite(finished) ? `${t.dashboard.jobTook} ${formatDuration(finished - started)}` : null;
+    }
+    if (job.status === 'RUNNING' || job.status === 'CANCELLING') {
+      const elapsed = `${t.dashboard.jobRunningFor} ${formatDuration(nowMs - started)}`;
+      const leftMs = job.status === 'RUNNING' ? jobTimeLeftMs(job, nowMs - started) : null;
+      return leftMs === null
+        ? elapsed
+        : `${elapsed} · ${t.dashboard.jobTimeLeft.replace('{time}', formatDuration(leftMs))}`;
+    }
+    return null;
+  };
+
+  /**
+   * Estimated time left of a running job. Optimization reports its own estimate from FFmpeg's speed, which
+   * is counted down between polls; other jobs are extrapolated from progress over elapsed time.
+   */
+  const jobTimeLeftMs = (job: BackgroundJobDto, elapsedMs: number): number | null => {
+    const r = job.result as { etaSeconds?: unknown; etaAt?: unknown };
+    if (typeof r?.etaSeconds === 'number' && typeof r.etaAt === 'string') {
+      const at = Date.parse(r.etaAt);
+      if (!Number.isFinite(at)) return null;
+      const left = r.etaSeconds * 1000 - Math.max(0, nowMs - at);
+      return left > 0 ? left : null;
+    }
+    // An optimization sets 10% before encoding starts, so its progress says nothing until FFmpeg reports
+    if (job.job_type === 'OPTIMIZE') return null;
+    const p = job.progress;
+    if (!(p >= 0.02 && p < 1) || elapsedMs < 3000) return null;
+    return (elapsedMs * (1 - p)) / p;
+  };
+
+  const mediaQuery = mediaSearch.trim().toLowerCase();
+  const filteredMediaItems = mediaQuery
+    ? mediaItems.filter((item) =>
+        [item.title, item.original_title, item.year ? String(item.year) : '']
+          .some((v) => v && v.toLowerCase().includes(mediaQuery)),
+      )
+    : mediaItems;
 
   const activeJobs = jobs.filter((j) => j.status === 'RUNNING' || j.status === 'QUEUED' || j.status === 'CANCELLING');
   const optimizeJobs = jobs.filter((j) => j.job_type === 'OPTIMIZE');
@@ -577,8 +767,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {jobs.slice(0, 6).map((job) => (
                         <div key={job.id} className="border-b border-slate-800/70 pb-3 last:border-0 last:pb-0">
                           <div className="flex items-center justify-between text-sm">
-                            <span className="font-medium text-slate-200">
-                              {job.job_type} · {job.status}
+                            <span className="min-w-0">
+                              <span className="font-medium text-slate-200">
+                                {job.job_type} · {job.status}
+                              </span>
+                              {jobDurationLabel(job) ? (
+                                <span className="ml-2 font-mono text-xs tabular-nums text-slate-400">
+                                  {jobDurationLabel(job)}
+                                </span>
+                              ) : null}
                             </span>
                             <div className="flex items-center gap-2">
                               <span className="font-mono text-xs tabular-nums text-slate-400">
@@ -902,18 +1099,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <input
                       value={mediaSearch}
                       onChange={(e) => setMediaSearch(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') loadAll();
-                      }}
                       placeholder={t.media.filterPlaceholder}
                       className="rounded-lg border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                     />
                   </div>
                   <button
-                    onClick={loadAll}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                    onClick={openCleanupDialog}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
                   >
-                    {t.media.filterBtn}
+                    <Trash2 className="h-4 w-4" />
+                    <span>{t.media.cleanupMissingBtn}</span>
                   </button>
                 </div>
               </div>
@@ -921,13 +1116,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {/* Logical Items Grid */}
               <div>
                 <h2 className="font-display text-base font-semibold text-white mb-3">
-                  {t.media.logicalItems} ({mediaItems.length})
+                  {t.media.logicalItems} ({filteredMediaItems.length})
                 </h2>
+                {filteredMediaItems.length === 0 && mediaItems.length > 0 ? (
+                  <p className="text-sm text-slate-400">{t.media.noItemsFound}</p>
+                ) : null}
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                  {mediaItems.map((item) => (
+                  {filteredMediaItems.map((item) => (
                     <div
                       key={item.id}
-                      className="flex gap-3.5 rounded-xl border border-slate-800 bg-[#111827] p-3.5"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openItemDialog(item)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openItemDialog(item);
+                        }
+                      }}
+                      className="flex cursor-pointer gap-3.5 rounded-xl border border-slate-800 bg-[#111827] p-3.5 transition-colors hover:border-slate-600 hover:bg-slate-900 focus:border-blue-500 focus:outline-none"
                     >
                       <MediaPoster
                         src={item.posterUrl}
@@ -952,7 +1159,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                         <div className="flex items-center gap-2 pt-2">
                           <button
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setEditingItem(item);
                               setRematchQuery(item.title);
                               setRematchResults([]);
@@ -966,81 +1174,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     </div>
                   ))}
-                </div>
-              </div>
-
-              {/* Physical Files Table */}
-              <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-                <h2 className="font-display text-base font-semibold text-white mb-3">
-                  {t.media.physicalFiles} ({mediaFiles.length})
-                </h2>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 text-slate-400">
-                        <th className="py-2 pr-4 font-medium">{t.media.colFile}</th>
-                        <th className="py-2 pr-4 font-medium">{t.media.colKind}</th>
-                        <th className="py-2 pr-4 font-medium">{t.media.colStatus}</th>
-                        <th className="py-2 pr-4 font-medium">{t.media.colSize}</th>
-                        <th className="py-2 pr-4 font-medium">{t.media.colStreams}</th>
-                        <th className="py-2 font-medium text-right">{t.media.colActions}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60">
-                      {mediaFiles.map((f) => (
-                        <tr key={f.id} className="hover:bg-slate-900/50">
-                          <td className="py-2.5 pr-4">
-                            <p className="font-medium text-slate-100">{f.file_name}</p>
-                            <p className="font-mono text-[11px] text-slate-500 truncate max-w-xs">{f.file_path}</p>
-                          </td>
-                          <td className="py-2.5 pr-4">
-                            <span
-                              className={
-                                f.file_kind === 'OPTIMIZED' ? 'text-blue-400 font-medium' : 'text-slate-300'
-                              }
-                            >
-                              {f.file_kind}
-                            </span>
-                          </td>
-                          <td className="py-2.5 pr-4">
-                            <span
-                              className={
-                                f.availability === 'AVAILABLE'
-                                  ? 'text-emerald-400'
-                                  : f.availability === 'MISSING'
-                                    ? 'text-red-400'
-                                    : 'text-amber-400'
-                              }
-                            >
-                              {f.availability}
-                            </span>
-                          </td>
-                          <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-300">
-                            {formatBytes(f.file_size)}
-                          </td>
-                          <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-400">
-                            {f.streams.length} emb · {f.sidecars.length} srt
-                          </td>
-                          <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
-                            <button
-                              onClick={() => setSelectedFile(f)}
-                              className="rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800"
-                            >
-                              {t.media.inspectFfprobe}
-                            </button>
-                            {f.file_kind === 'ORIGINAL' && f.availability === 'AVAILABLE' ? (
-                              <button
-                                onClick={() => handleOptimizeFile(f.id)}
-                                className="rounded bg-blue-600/20 border border-blue-500/30 px-2 py-1 text-blue-300 hover:bg-blue-600/30"
-                              >
-                                {t.media.optimizeCopy}
-                              </button>
-                            ) : null}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
                 </div>
               </div>
             </div>
@@ -1068,6 +1201,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </p>
                           <p className="font-mono text-xs text-slate-400">
                             {t.optimization.progressLabel}: {Math.round(j.progress * 100)}%
+                            {jobDurationLabel(j) ? ` · ${jobDurationLabel(j)}` : ''}
                             {j.result?.optimizedSizeBytes
                               ? ` · ${t.optimization.outputLabel} ${formatBytes(Number(j.result.optimizedSizeBytes))}`
                               : ''}
@@ -1212,6 +1346,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
                   />
                 </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs text-slate-400 mb-1">{t.settings.optimizedDir}</label>
+                  <input
+                    value={settings.optimizedDir ?? ''}
+                    onChange={(e) => setSettings({ ...settings, optimizedDir: e.target.value })}
+                    placeholder={pathsInfo?.dataDir ? `${pathsInfo.dataDir}${pathsInfo.dataDir.includes('\\') ? '\\' : '/'}optimized` : ''}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white placeholder:text-slate-600"
+                  />
+                  <p className="mt-1 text-xs text-slate-500">{t.settings.optimizedDirHint}</p>
+                </div>
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
                     {t.settings.tmdbApiKey} ({settings.tmdbConfigured ? t.settings.configured : t.settings.notConfigured})
@@ -1272,6 +1416,257 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ) : null}
         </div>
       </main>
+
+      {/* Modal: Cleanup of titles deleted from disk */}
+      {cleanupItems ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !cleanupBusy) setCleanupItems(null);
+          }}
+        >
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-800 p-5">
+              <div>
+                <h3 className="font-display text-lg font-semibold text-white">{t.media.cleanupTitle}</h3>
+                {cleanupItems.length > 0 ? (
+                  <p className="mt-1 text-sm text-slate-400">{t.media.cleanupDesc}</p>
+                ) : null}
+              </div>
+              <button
+                onClick={() => setCleanupItems(null)}
+                disabled={cleanupBusy}
+                className="rounded bg-slate-800 px-3 py-1 text-xs text-white hover:bg-slate-700 disabled:opacity-40"
+              >
+                {t.modals.close}
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-5 py-3">
+              {cleanupItems.length === 0 ? (
+                <p className="py-2 text-sm text-slate-400">{t.media.cleanupNone}</p>
+              ) : (
+                <div className="divide-y divide-slate-800/60">
+                  {cleanupItems.map((item) => (
+                    <div key={item.id} className="flex items-center justify-between gap-4 py-2.5 text-sm">
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-slate-100">{item.title}</p>
+                        <p className="font-mono text-[11px] text-slate-500">
+                          {item.type}
+                          {item.year ? ` · ${item.year}` : ''}
+                          {' · '}
+                          {item.missingFileCount} {t.media.cleanupDeletedFiles}
+                        </p>
+                      </div>
+                      {item.optimizedCopyCount > 0 ? (
+                        <span className="shrink-0 font-mono text-xs text-blue-300">
+                          {item.optimizedCopyCount} {t.media.cleanupCopies} · {formatBytes(item.optimizedCopyBytes)}
+                        </span>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {cleanupItems.length > 0 ? (
+              <div className="flex justify-end border-t border-slate-800 p-4">
+                <button
+                  onClick={handleCleanupConfirm}
+                  disabled={cleanupBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span>
+                    {t.media.cleanupConfirm} ({cleanupItems.length})
+                  </span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Modal: Catalog item files (Media & Metadata) */}
+      {openItem ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeItemDialog();
+          }}
+        >
+          <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
+            <div className="flex items-start gap-4 border-b border-slate-800 p-5">
+              <MediaPoster
+                src={openItem.posterUrl}
+                title={openItem.title}
+                year={openItem.year}
+                type={openItem.type}
+                className="h-24 w-16 shrink-0 rounded-lg"
+              />
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display truncate text-lg font-semibold text-white">{openItem.title}</h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  {openItem.type}
+                  {openItem.is_animation ? ` · ${t.media.animationTag}` : ''}
+                  {openItem.year ? ` · ${openItem.year}` : ''}
+                  {' · '}
+                  {openItem.match_status}
+                </p>
+                <button
+                  onClick={() => {
+                    setEditingItem(openItem);
+                    setRematchQuery(openItem.title);
+                    setRematchResults([]);
+                  }}
+                  className="mt-2 inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                >
+                  <Wrench className="h-3 w-3" />
+                  <span>{t.media.editRematch}</span>
+                </button>
+              </div>
+              <button
+                onClick={closeItemDialog}
+                className="rounded bg-slate-800 px-3 py-1 text-xs text-white hover:bg-slate-700"
+              >
+                {t.modals.close}
+              </button>
+            </div>
+
+            {(() => {
+              const files = itemFiles ?? [];
+              const optimizableIds = files.filter(isOptimizable).map((f) => f.id);
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3">
+                  <h4 className="font-display text-sm font-semibold text-white">
+                    {t.media.itemFilesTitle} ({files.length})
+                  </h4>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => setCheckedFileIds(new Set(optimizableIds))}
+                      disabled={optimizableIds.length === 0}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      {t.media.selectAll}
+                    </button>
+                    <button
+                      onClick={() => setCheckedFileIds(new Set())}
+                      disabled={checkedFileIds.size === 0}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      {t.media.clearSelection}
+                    </button>
+                    <button
+                      onClick={handleOptimizeChecked}
+                      disabled={checkedFileIds.size === 0}
+                      className="rounded border border-blue-500/30 bg-blue-600/20 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-40"
+                    >
+                      {t.media.optimizeSelected}
+                      {checkedFileIds.size > 0 ? ` (${checkedFileIds.size})` : ''}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="flex-1 overflow-y-auto p-5">
+              {itemFiles === null ? (
+                <p className="text-sm text-slate-400">{t.media.loadingFiles}</p>
+              ) : itemFiles.length === 0 ? (
+                <p className="text-sm text-slate-400">{t.media.noFiles}</p>
+              ) : (
+                <div className="space-y-5">
+                  {groupItemFiles(openItem, itemFiles).map((group) => {
+                    const groupIds = group.files.filter(isOptimizable).map((f) => f.id);
+                    const checkedInGroup = groupIds.filter((id) => checkedFileIds.has(id)).length;
+                    return (
+                      <div key={group.key}>
+                        {group.label ? (
+                          <label className="mb-2 flex cursor-pointer items-start gap-2.5 border-b border-slate-800 pb-2">
+                            <input
+                              type="checkbox"
+                              className="mt-0.5 h-4 w-4 accent-blue-500"
+                              disabled={groupIds.length === 0}
+                              checked={groupIds.length > 0 && checkedInGroup === groupIds.length}
+                              ref={(el) => {
+                                if (el) el.indeterminate = checkedInGroup > 0 && checkedInGroup < groupIds.length;
+                              }}
+                              onChange={(e) => toggleChecked(groupIds, e.target.checked)}
+                            />
+                            <span className="min-w-0">
+                              <span className="block text-sm font-semibold text-white">
+                                {group.label}
+                                <span className="ml-2 font-mono text-xs font-normal text-slate-500">
+                                  {group.files.length}
+                                </span>
+                              </span>
+                              {group.folders.map((dir) => (
+                                <span key={dir} className="block truncate font-mono text-[11px] text-slate-500">
+                                  {dir}
+                                </span>
+                              ))}
+                            </span>
+                          </label>
+                        ) : null}
+                        <div className="divide-y divide-slate-800/60">
+                          {group.files.map((f) => (
+                            <div key={f.id} className="flex items-center gap-3 py-2 text-xs">
+                              <input
+                                type="checkbox"
+                                className="h-4 w-4 shrink-0 accent-blue-500"
+                                disabled={!isOptimizable(f)}
+                                checked={checkedFileIds.has(f.id)}
+                                onChange={(e) => toggleChecked([f.id], e.target.checked)}
+                                aria-label={f.file_name}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate font-medium text-slate-100">
+                                  {f.episode_number !== null && f.episode_number !== undefined ? (
+                                    <span className="mr-1.5 font-mono text-slate-400">
+                                      E{String(f.episode_number).padStart(2, '0')}
+                                    </span>
+                                  ) : null}
+                                  {f.file_name}
+                                </p>
+                                <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                                  <span className={f.file_kind === 'OPTIMIZED' ? 'text-blue-400' : ''}>{f.file_kind}</span>
+                                  {' · '}
+                                  <span
+                                    className={
+                                      f.availability === 'AVAILABLE'
+                                        ? 'text-emerald-400'
+                                        : f.availability === 'MISSING'
+                                          ? 'text-red-400'
+                                          : 'text-amber-400'
+                                    }
+                                  >
+                                    {f.availability}
+                                  </span>
+                                  {' · '}
+                                  {formatBytes(f.file_size)}
+                                  {' · '}
+                                  {f.streams.length} emb · {f.sidecars.length} srt
+                                  {f.has_optimized_copy ? (
+                                    <span className="text-blue-400"> · {t.media.hasOptimizedCopy}</span>
+                                  ) : null}
+                                </p>
+                              </div>
+                              <button
+                                onClick={() => setSelectedFile(f)}
+                                className="shrink-0 rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800"
+                              >
+                                {t.media.inspectFfprobe}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Modal: FFprobe Stream Inspector */}
       {selectedFile ? (

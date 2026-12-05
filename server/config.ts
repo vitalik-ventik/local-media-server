@@ -21,8 +21,9 @@ export interface ServerPaths {
   backupsDir: string;
 }
 
-export function resolveServerPaths(dataDir: string): ServerPaths {
+export function resolveServerPaths(dataDir: string, customOptimizedDir?: string): ServerPaths {
   const abs = path.resolve(dataDir);
+  const optimizedDir = customOptimizedDir?.trim() ? path.resolve(customOptimizedDir.trim()) : path.join(abs, 'optimized');
   return {
     dataDir: abs,
     configDir: path.join(abs, 'config'),
@@ -33,10 +34,10 @@ export function resolveServerPaths(dataDir: string): ServerPaths {
     postersDir: path.join(abs, 'cache', 'artwork', 'posters'),
     backdropsDir: path.join(abs, 'cache', 'artwork', 'backdrops'),
     metadataCacheDir: path.join(abs, 'cache', 'metadata'),
-    optimizedDir: path.join(abs, 'optimized'),
-    optimizedMoviesDir: path.join(abs, 'optimized', 'movies'),
-    optimizedSeriesDir: path.join(abs, 'optimized', 'series'),
-    optimizedOtherDir: path.join(abs, 'optimized', 'other'),
+    optimizedDir,
+    optimizedMoviesDir: path.join(optimizedDir, 'movies'),
+    optimizedSeriesDir: path.join(optimizedDir, 'series'),
+    optimizedOtherDir: path.join(optimizedDir, 'other'),
     transcodeSessionsDir: path.join(abs, 'transcode', 'sessions'),
     logsDir: path.join(abs, 'logs'),
     backupsDir: path.join(abs, 'backups'),
@@ -52,16 +53,37 @@ export function ensureServerDirectories(paths: ServerPaths): void {
     paths.postersDir,
     paths.backdropsDir,
     paths.metadataCacheDir,
-    paths.optimizedDir,
-    paths.optimizedMoviesDir,
-    paths.optimizedSeriesDir,
-    paths.optimizedOtherDir,
     paths.transcodeSessionsDir,
     paths.logsDir,
     paths.backupsDir,
   ];
   for (const dir of dirs) {
     fs.mkdirSync(dir, { recursive: true });
+  }
+  // The optimized folder may be on another drive: if it is not reachable right now the server still starts,
+  // and an optimization job reports the error when it tries to write there.
+  for (const dir of [paths.optimizedMoviesDir, paths.optimizedSeriesDir, paths.optimizedOtherDir]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** Throws a readable error unless `dir` exists (or can be created) and is writable. */
+export function assertWritableDirectory(dir: string): void {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    throw new Error(`Cannot create folder ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const probe = path.join(dir, `.lms-write-test-${process.pid}-${Date.now()}`);
+  try {
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+  } catch (err) {
+    throw new Error(`Folder ${dir} is not writable: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -72,6 +94,7 @@ export function defaultServerConfig(): ServerConfig {
     host: process.env.HOST || '0.0.0.0',
     port: Number(process.env.PORT || 3000),
     dataDir,
+    optimizedDir: '',
     ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
     ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
     tmdbApiKey: process.env.TMDB_API_KEY || '',
@@ -109,6 +132,10 @@ export class ConfigManager {
     this.paths = resolveServerPaths(defaults.dataDir);
     ensureServerDirectories(this.paths);
     this.config = this.loadFromFile(defaults);
+    if (this.config.optimizedDir?.trim()) {
+      this.paths = resolveServerPaths(this.config.dataDir, this.config.optimizedDir);
+      ensureServerDirectories(this.paths);
+    }
   }
 
   private loadFromFile(defaults: ServerConfig): ServerConfig {
@@ -198,8 +225,18 @@ export class ConfigManager {
       next.uiLanguage = 'en';
     }
 
+    next.optimizedDir = typeof next.optimizedDir === 'string' ? next.optimizedDir.trim() : '';
+    if (next.optimizedDir) {
+      if (!path.isAbsolute(next.optimizedDir)) {
+        throw new Error('The optimized copies folder must be an absolute path.');
+      }
+      if (next.optimizedDir !== (this.config.optimizedDir || '').trim()) {
+        assertWritableDirectory(next.optimizedDir);
+      }
+    }
+
     this.config = next;
-    this.paths = resolveServerPaths(next.dataDir);
+    this.paths = resolveServerPaths(next.dataDir, next.optimizedDir);
     ensureServerDirectories(this.paths);
     this.saveToFile(next);
     return this.getConfig();
