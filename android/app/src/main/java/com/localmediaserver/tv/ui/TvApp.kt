@@ -167,6 +167,8 @@ fun TvApp(
         var progressVersion by remember { mutableIntStateOf(0) }
         // Card to focus again when returning from the detail screen or the player
         var restoreFocusKey by remember { mutableStateOf<String?>(null) }
+        // At launch nothing is focused: the first card of the top home row takes focus once the library loads
+        var homeInitialFocusPending by remember { mutableStateOf(true) }
 
         // Library state
         var continueWatching by remember { mutableStateOf<List<ContinueWatchingItemModel>>(emptyList()) }
@@ -448,6 +450,8 @@ fun TvApp(
                             recentRowState = recentRowState,
                             restoreFocusKey = restoreFocusKey,
                             onFocusRestored = onFocusRestored,
+                            initialFocusPending = homeInitialFocusPending && !railHasFocus,
+                            onInitialFocusDone = { homeInitialFocusPending = false },
                             onSelectMedia = { id, focusKey -> openMedia(id, focusKey) },
                             onStartPlayback = { req, focusKey -> startPlayback(req, focusKey) },
                             onRefresh = { refreshLibraryData(apiClient, registeredClientId) }
@@ -583,6 +587,7 @@ fun TvApp(
                     onFocusChange = { railHasFocus = it },
                     onSelect = { tab ->
                         if (activeTab != tab) restoreFocusKey = null
+                        homeInitialFocusPending = false
                         activeTab = tab
                         focusContentRequest++
                     }
@@ -1112,6 +1117,8 @@ private fun HomeTabContent(
     recentRowState: LazyListState,
     restoreFocusKey: String?,
     onFocusRestored: () -> Unit,
+    initialFocusPending: Boolean,
+    onInitialFocusDone: () -> Unit,
     onSelectMedia: (itemId: String, focusKey: String) -> Unit,
     onStartPlayback: (ActivePlaybackRequest, focusKey: String) -> Unit,
     onRefresh: () -> Unit
@@ -1148,6 +1155,25 @@ private fun HomeTabContent(
         }
     }
 
+    // First launch: focus the first card of the top row (not whatever the system picks)
+    val initialFocusKey = if (initialFocusPending && restoreFocusKey == null) {
+        continueWatching.firstOrNull()?.let { "cw:${it.mediaItemId}" }
+            ?: recentlyAdded.firstOrNull()?.let { "recent:${it.id}" }
+    } else null
+    val onInitialFocused = {
+        onFocusRestored()
+        onInitialFocusDone()
+    }
+    // The home screen shows before the library loads, so "Continue watching" is inserted above the
+    // "Recently added" header later. LazyColumn keeps the old first item in place, which would leave the
+    // new top row scrolled off screen: scroll back to the top when the row appears.
+    val hasContinueWatching = continueWatching.isNotEmpty()
+    var hadContinueWatching by remember { mutableStateOf(hasContinueWatching) }
+    LaunchedEffect(hasContinueWatching) {
+        if (hasContinueWatching && !hadContinueWatching) listState.scrollToItem(0)
+        hadContinueWatching = hasContinueWatching
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
     HomeHeroText(hero)
     LazyColumn(
@@ -1174,11 +1200,12 @@ private fun HomeTabContent(
                 ) {
                     items(continueWatching, key = { it.key() }) { cw ->
                         val focusKey = "cw:${cw.mediaItemId}"
+                        val initial = initialFocusKey == focusKey && cw === continueWatching.first()
                         ContinueWatchingCard(
                             cw = cw,
                             subtitle = cwSubtitles[cw.key()].orEmpty(),
-                            requestFocusOnAppear = restoreFocusKey == focusKey,
-                            onFocusRestored = onFocusRestored,
+                            requestFocusOnAppear = restoreFocusKey == focusKey || initial,
+                            onFocusRestored = if (initial) onInitialFocused else onFocusRestored,
                             onFocused = { onHeroFocus(heroOfCw(cw)) },
                             onClick = {
                                 val cwFile = cw.file
@@ -1256,11 +1283,12 @@ private fun HomeTabContent(
                 ) {
                     items(recentlyAdded, key = { it.id }) { item ->
                         val focusKey = "recent:${item.id}"
+                        val initial = initialFocusKey == focusKey
                         MediaPosterCard(
                             item = item,
                             modifier = Modifier.width(POSTER_WIDTH),
-                            requestFocusOnAppear = restoreFocusKey == focusKey,
-                            onFocusRestored = onFocusRestored,
+                            requestFocusOnAppear = restoreFocusKey == focusKey || initial,
+                            onFocusRestored = if (initial) onInitialFocused else onFocusRestored,
                             onFocused = { onHeroFocus(heroOfItem(item)) },
                             onClick = { onSelectMedia(item.id, focusKey) }
                         )
