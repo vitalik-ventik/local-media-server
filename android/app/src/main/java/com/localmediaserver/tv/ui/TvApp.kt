@@ -2347,24 +2347,31 @@ private fun SettingsTabContent(
                                 color = Color(0xFFFBBF24),
                                 style = MaterialTheme.typography.bodyMedium
                             )
-                        } else if (isDownloadingApk) {
-                            LinearProgressIndicator(
-                                progress = { downloadProgress / 100f },
-                                modifier = Modifier.fillMaxWidth().height(8.dp)
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = stringResource(R.string.update_downloading, downloadProgress),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
                         } else {
-                            FocusableActionButton(
-                                onClick = { onDownloadAndInstall(release) },
-                                containerColor = Color(0xFF065F46)
+                            // The button stays in place while downloading: removing the focused button
+                            // would send focus to the side menu, which then opens over the settings.
+                            // Progress sits to its right so nothing below shifts.
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.update_download_install_btn))
+                                FocusableActionButton(
+                                    onClick = { if (!isDownloadingApk) onDownloadAndInstall(release) },
+                                    containerColor = Color(0xFF065F46)
+                                ) {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (isDownloadingApk) stringResource(R.string.update_downloading, downloadProgress)
+                                        else stringResource(R.string.update_download_install_btn)
+                                    )
+                                }
+                                if (isDownloadingApk) {
+                                    LinearProgressIndicator(
+                                        progress = { downloadProgress / 100f },
+                                        modifier = Modifier.weight(1f).height(8.dp)
+                                    )
+                                }
                             }
                         }
                         if (needsInstallPermission) {
