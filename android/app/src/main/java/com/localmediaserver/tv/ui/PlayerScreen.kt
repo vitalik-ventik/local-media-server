@@ -15,6 +15,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
@@ -82,6 +84,8 @@ import java.util.Locale
 
 private const val SEEK_STEP_MS = 10_000L
 private const val OSD_HIDE_TIMEOUT_MS = 5_000L
+/** Controls shown by playback start itself (no key pressed yet) leave sooner. */
+private const val OSD_STARTUP_HIDE_TIMEOUT_MS = 2_000L
 private const val SEEK_COMMIT_IDLE_MS = 700L
 private const val HEARTBEAT_INTERVAL_MS = 15_000L
 private const val UP_NEXT_COUNTDOWN_SEC = 10
@@ -139,6 +143,8 @@ fun PlayerScreen(
     var errorDetail by remember { mutableStateOf<String?>(null) }
     var showOverlay by remember { mutableStateOf(true) }
     var interactionNonce by remember { mutableIntStateOf(0) }
+    // True while the controls on screen came from playback starting, not from a key press
+    var startupOsd by remember { mutableStateOf(true) }
     var activePanel by remember { mutableStateOf<String?>(null) } // "MODE" | "AUDIO" | "SUB"
     var focusedRow by remember { mutableIntStateOf(1) } // 1 = Play/Pause + Tracker Row, 2 = Config Row
     var currentPosMs by remember { mutableLongStateOf(initialPositionMs) }
@@ -332,9 +338,17 @@ fun PlayerScreen(
                 .filter { it.type == C.TRACK_TYPE_AUDIO }
                 .flatMap { g -> (0 until g.length).map { idx -> g to idx } }
             val ordinal = audioStreams.indexOfFirst { it.streamIndex == s.selectedAudioStreamIndex }
-            val chosen = audioEntries.firstOrNull { (g, idx) ->
-                g.getTrackFormat(idx).id == s.selectedAudioStreamIndex.toString()
-            } ?: audioEntries.getOrNull(ordinal)
+            // Container track numbers start at 1 while ffprobe indexes start at 0, so they are compared only
+            // when the player skipped some tracks and positions no longer line up. Merged sources prefix
+            // the id ("0:2").
+            val containerTrackId = (s.selectedAudioStreamIndex + 1).toString()
+            val chosen = if (audioEntries.size == audioStreams.size) {
+                audioEntries.getOrNull(ordinal)
+            } else {
+                audioEntries.firstOrNull { (g, idx) ->
+                    g.getTrackFormat(idx).id?.substringAfterLast(':') == containerTrackId
+                } ?: audioEntries.getOrNull(ordinal)
+            }
 
             if (chosen != null) {
                 builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
@@ -615,6 +629,7 @@ fun PlayerScreen(
 
     LaunchedEffect(mediaFile.id) {
         isSwitching = true
+        startupOsd = true
         hasError = false
         runCatching {
             api.startPlaybackSession(
@@ -636,11 +651,12 @@ fun PlayerScreen(
     }
 
     // Auto-hide OSD ONLY while playing; keep controls visible continuously while paused
-    LaunchedEffect(showOverlay, isPlaying, activePanel, hasError, isSwitching, interactionNonce) {
+    LaunchedEffect(showOverlay, isPlaying, activePanel, hasError, isSwitching, interactionNonce, startupOsd) {
         if (showOverlay && isPlaying && activePanel == null && !hasError && !isSwitching) {
-            delay(OSD_HIDE_TIMEOUT_MS)
+            delay(if (startupOsd) OSD_STARTUP_HIDE_TIMEOUT_MS else OSD_HIDE_TIMEOUT_MS)
             if (isPlaying) {
                 showOverlay = false
+                startupOsd = false
             }
         }
     }
@@ -1038,6 +1054,8 @@ fun PlayerScreen(
                 if (keyEvent.type != KeyEventType.KeyDown) {
                     return@onPreviewKeyEvent false
                 }
+                // Any key press means the viewer wants the controls: full timeout from now on
+                startupOsd = false
                 val code = keyEvent.nativeKeyEvent.keyCode
 
                 if (hasError || upNextActive) return@onPreviewKeyEvent false
@@ -1534,7 +1552,10 @@ fun PlayerScreen(
                         PopupOption(
                             id = "audio:${stream.streamIndex}",
                             label = label,
-                            badge = stream.channels?.let { "${it}ch" },
+                            badge = listOfNotNull(
+                                stream.codec.uppercase().takeIf { it.isNotBlank() },
+                                channelsLabel(stream.channels)
+                            ).joinToString(" "),
                             selected = session?.selectedAudioStreamIndex == stream.streamIndex,
                             onSelect = {
                                 rememberAudioChoice(stream)
@@ -1581,7 +1602,7 @@ fun PlayerScreen(
                         val ref = "stream:${sub.streamIndex}"
                         val label = listOfNotNull(
                             sub.language?.uppercase(),
-                            sub.title ?: sub.codec.uppercase()
+                            compactTrackTitle(sub.title) ?: sub.codec.uppercase()
                         ).joinToString(" · ").ifBlank { context.getString(R.string.player_track_n, sub.streamIndex) }
                         val badge = when {
                             sub.isBitmapSubtitle -> bitmapBadgeText
@@ -1642,7 +1663,19 @@ fun PlayerScreen(
                 else -> emptyList()
             }
 
-            val firstSelectedIndex = options.indexOfFirst { it.selected }.let { if (it >= 0) it else 0 }
+            // The panel itself holds the focus and moves this index. Focusing the rows does not work for long
+            // lists: LazyColumn creates only visible rows, so a selected row below the fold cannot take focus.
+            var popupIndex by remember(activePanel) {
+                mutableIntStateOf(options.indexOfFirst { it.selected }.coerceAtLeast(0))
+            }
+            var popupSelectPressed by remember(activePanel) { mutableStateOf(false) }
+            val popupListState = remember(activePanel) { LazyListState(firstVisibleItemIndex = popupIndex) }
+            LaunchedEffect(popupListState, popupIndex) {
+                // Wait for layout, then keep the highlighted row about a third down the list
+                withFrameNanos { }
+                val viewportHeight = popupListState.layoutInfo.viewportSize.height
+                popupListState.scrollToItem(popupIndex, -viewportHeight / 3)
+            }
 
             Box(
                 modifier = Modifier
@@ -1660,8 +1693,46 @@ fun PlayerScreen(
                 Surface(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .width(400.dp)
-                        .pointerInput(Unit) { detectTapGestures { } },
+                        .width(480.dp)
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .focusRequester(popupFocusRequester)
+                        .onKeyEvent { keyEvent ->
+                            val isDown = keyEvent.type == KeyEventType.KeyDown
+                            val isFirstDown = isDown && keyEvent.nativeKeyEvent.repeatCount == 0
+                            when (keyEvent.nativeKeyEvent.keyCode) {
+                                KeyEvent.KEYCODE_DPAD_UP -> {
+                                    // A held key stops at the edge; a new press wraps around
+                                    if (isDown && popupIndex > 0) {
+                                        popupIndex--
+                                    } else if (isFirstDown && options.isNotEmpty()) {
+                                        popupIndex = options.lastIndex
+                                    }
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                    if (isDown && popupIndex < options.lastIndex) {
+                                        popupIndex++
+                                    } else if (isFirstDown) {
+                                        popupIndex = 0
+                                    }
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_CENTER,
+                                KeyEvent.KEYCODE_ENTER,
+                                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                    // Act on release, so the release does not click the control focused next
+                                    if (isFirstDown) {
+                                        popupSelectPressed = true
+                                    } else if (!isDown && popupSelectPressed) {
+                                        popupSelectPressed = false
+                                        options.getOrNull(popupIndex)?.onSelect?.invoke()
+                                    }
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                        .focusable(),
                     color = Color(0xFF0B0F14).copy(alpha = 0.96f)
                 ) {
                     Column(modifier = Modifier.padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp)) {
@@ -1704,18 +1775,14 @@ fun PlayerScreen(
                             )
                         } else {
                             LazyColumn(
+                                state = popupListState,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 itemsIndexed(options, key = { _, item -> item.id }) { index, opt ->
-                                    val itemModifier = if (index == firstSelectedIndex) {
-                                        Modifier.focusRequester(popupFocusRequester)
-                                    } else {
-                                        Modifier
-                                    }
                                     PopupTrackListItem(
                                         option = opt,
-                                        modifier = itemModifier
+                                        focused = index == popupIndex
                                     )
                                 }
                             }
@@ -1811,24 +1878,50 @@ private fun UpNextOverlay(
 }
 
 private fun formatAudioTrackLabel(stream: MediaStreamModel, fallback: String): String {
+    // Codec and channels are in the badge
     return listOfNotNull(
         stream.language?.uppercase(),
-        stream.codec.uppercase().takeIf { it.isNotBlank() },
-        stream.title
+        compactTrackTitle(stream.title)
     ).joinToString(" · ").ifBlank { fallback }
+}
+
+private val ENGLISH_LANGUAGE_NAMES: Set<String> by lazy {
+    Locale.getISOLanguages().mapTo(HashSet()) { Locale(it).getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT) }
+}
+
+/** Codec, bitrate or channel layout on its own, e.g. "E-AC-3", "192 kbps", "2.0 (stereo)". */
+private val TECHNICAL_TITLE_PART = Regex(
+    """(e-?)?ac-?3|(he-)?aac|dts(-?(hd|x))?(\s*ma)?|truehd|flac|opus|mp3|l?pcm|\d+([.,]\d+)?\s*[km]bps|\d\.\d(\s*\(.*\))?""",
+    RegexOption.IGNORE_CASE
+)
+
+/**
+ * Releases with many tracks use titles like "Ukrainian | AC-3 | 2.0 | 192 kbps | DUB | Studio", which all
+ * start the same. Drops the parts already shown elsewhere and keeps what tells the tracks apart.
+ */
+private fun compactTrackTitle(title: String?): String? {
+    val clean = title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if ('|' !in clean) return clean
+    return clean.split('|')
+        .map { it.trim() }
+        .filter {
+            it.isNotEmpty() && !TECHNICAL_TITLE_PART.matches(it) && it.lowercase(Locale.ROOT) !in ENGLISH_LANGUAGE_NAMES
+        }
+        .joinToString(" · ")
+        .ifEmpty { null }
 }
 
 @Composable
 private fun PopupTrackListItem(
     option: PopupOption,
-    modifier: Modifier = Modifier
+    focused: Boolean
 ) {
-    var focused by remember { mutableStateOf(false) }
     Surface(
         onClick = option.onSelect,
-        modifier = modifier
+        // Still clickable by touch or mouse; the panel handles the remote's keys
+        modifier = Modifier
             .fillMaxWidth()
-            .onFocusChanged { focused = it.isFocused },
+            .focusProperties { canFocus = false },
         shape = RoundedCornerShape(10.dp),
         color = when {
             focused -> Color.White
@@ -1864,7 +1957,7 @@ private fun PopupTrackListItem(
                     color = if (focused) Color(0xFF0B0F14) else Color.White,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
+                    maxLines = if (focused) 4 else 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1949,17 +2042,18 @@ private fun splitPlayerTitle(title: String): Pair<String, String?> {
     return if (i > 0) title.substring(0, i) to title.substring(i + 3).trim().ifEmpty { null } else title to null
 }
 
+private fun channelsLabel(channels: Int?): String? = when (channels) {
+    null -> null
+    1 -> "1.0"
+    2 -> "2.0"
+    6 -> "5.1"
+    8 -> "7.1"
+    else -> "${channels}ch"
+}
+
 /** "RU 5.1" from the track's language and channel count. */
 private fun shortAudioLabel(stream: MediaStreamModel): String {
-    val channels = when (stream.channels) {
-        null -> null
-        1 -> "1.0"
-        2 -> "2.0"
-        6 -> "5.1"
-        8 -> "7.1"
-        else -> "${stream.channels}ch"
-    }
-    return listOfNotNull(shortLanguage(stream.language) ?: stream.title, channels).joinToString(" ").ifEmpty { "#${stream.streamIndex}" }
+    return listOfNotNull(shortLanguage(stream.language) ?: stream.title, channelsLabel(stream.channels)).joinToString(" ").ifEmpty { "#${stream.streamIndex}" }
 }
 
 private fun formatTimeMs(ms: Long): String {
